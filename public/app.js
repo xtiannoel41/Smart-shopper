@@ -58,6 +58,19 @@
     } catch (_) { /* dialog still works without the count */ }
   }
 
+  // ---------- Auto-add cheapest ----------
+  // ON by default; remembered on this device. When on, a search adds
+  // the cheapest item to the list automatically (server-side, with the
+  // duplicate guard); when off, searches behave as before.
+  const AUTO_ADD_KEY = 'smart-shopper-auto-add';
+  let autoAddOn = true;
+  try { autoAddOn = localStorage.getItem(AUTO_ADD_KEY) !== '0'; } catch (_) { /* private mode — stay on */ }
+  $('auto-add-toggle').checked = autoAddOn;
+  $('auto-add-toggle').addEventListener('change', (e) => {
+    autoAddOn = e.target.checked;
+    try { localStorage.setItem(AUTO_ADD_KEY, autoAddOn ? '1' : '0'); } catch (_) { /* not stored */ }
+  });
+
   // ---------- Search ----------
   async function doSearch(query) {
     query = (query || $('search-input').value || '').trim();
@@ -66,18 +79,20 @@
     const started = Date.now();
     $('search-status').textContent = 'Checking live prices at Woolworths, Coles, ALDI and IGA…';
     $('search-status').className = 'status';
+    $('auto-add-status').textContent = '';
     $('search-btn').disabled = true;
     const timer = setInterval(() => {
       $('search-status').textContent = 'Checking live prices… ' + Math.round((Date.now() - started) / 1000) + 's';
     }, 500);
     try {
-      const result = await api('/api/search?q=' + encodeURIComponent(query));
+      const result = await api('/api/search?q=' + encodeURIComponent(query) + '&autoAdd=' + (autoAddOn ? '1' : '0'));
       clearInterval(timer);
       $('search-btn').disabled = false;
       const secs = ((Date.now() - started) / 1000).toFixed(1);
       $('search-status').textContent = 'Prices checked live at ' + new Date(result.fetchedAt).toLocaleTimeString('en-AU') + ' (' + secs + 's)';
       currentResults = result;
       renderResults(result);
+      showAutoAddNote(result);
       renderRecent();
       renderHistory();
     } catch (e) {
@@ -85,6 +100,22 @@
       $('search-btn').disabled = false;
       $('search-status').textContent = 'Search failed: ' + e.message;
       $('search-status').className = 'status error';
+    }
+  }
+
+  async function showAutoAddNote(result) {
+    const el = $('auto-add-status');
+    const aa = result && result.autoAdd;
+    if (!aa || aa.status === 'none') { el.textContent = ''; return; }
+    if (aa.status === 'added') {
+      el.textContent = 'Added to your list: ' + aa.shop + ' ' + aa.name + ' ' + money(aa.price) + ' (cheapest)';
+      el.className = 'status ok';
+      // Refresh the list (and the tickets' "On your list" state).
+      await loadList();
+      if (currentResults) renderResults(currentResults);
+    } else if (aa.status === 'already') {
+      el.textContent = 'Already on your list under ' + aa.existingShop + '.';
+      el.className = 'status';
     }
   }
 
