@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Smart Shopper</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="app-header">
+  <h1>Smart Shopper</h1>
+  <p class="tagline">Compare grocery prices. Buy it where it's cheapest.</p>
+  <div class="mode-pills" role="group" aria-label="Mode">
+    <button id="mode-list" class="pill active" type="button">Add to weekly shopping list</button>
+    <button id="mode-compare" class="pill" type="button">Compare prices</button>
+  </div>
+</header>
+
+<main>
+  <section class="search-section">
+    <div class="search-row">
+      <input id="search-input" type="search" placeholder="Search a product — try milk, Tim Tam, Dynamo…" autocomplete="off" aria-label="Search a product">
+      <button id="camera-btn" class="icon-btn" type="button" title="Search by photo" aria-label="Search by photo">📷</button>
+      <button id="search-btn" class="btn-primary" type="button">Search</button>
+    </div>
+    <p id="search-status" class="status" aria-live="polite"></p>
+  </section>
+
+  <section id="verdict" class="verdict" hidden></section>
+
+  <section id="results" class="results" aria-live="polite"></section>
+
+  <section id="alternatives" class="alternatives" hidden>
+    <h2>Cheaper alternatives</h2>
+    <div id="alternatives-list" class="alt-list"></div>
+  </section>
+
+  <section id="list-section" class="list-section">
+    <div class="list-header">
+      <h2>Your list by shop</h2>
+      <button id="email-pdf-btn" class="btn-secondary" type="button">Email PDF checklist</button>
+    </div>
+    <p id="list-status" class="status"></p>
+    <div id="list-groups"></div>
+    <div id="list-total" class="total-tile" hidden></div>
+  </section>
+
+  <section class="side-sections">
+    <div class="side-card">
+      <h2>Watchlist</h2>
+      <div class="watch-add">
+        <input id="watch-input" type="text" placeholder="Watch a product…" aria-label="Watch a product">
+        <button id="watch-add-btn" class="btn-secondary" type="button">Watch</button>
+      </div>
+      <ul id="watchlist" class="watch-list"></ul>
+    </div>
+    <div class="side-card">
+      <h2>Recent searches</h2>
+      <ul id="recent-list" class="plain-list"></ul>
+      <h2>Price history</h2>
+      <ul id="history-list" class="plain-list"></ul>
+    </div>
+  </section>
+
+  <footer class="privacy-note">
+    <h2>Permissions &amp; privacy</h2>
+    <p><strong>Camera only</strong> — and only when you tap the 📷 button, to photograph a product for price search. Your photo stays on your device and is never uploaded. No microphone.</p>
+    <p><strong>Nothing else is ever asked for:</strong> no location, no contacts, no microphone, no notifications.</p>
+    <p><strong>No tracking:</strong> no analytics, no trackers, no ads. Nothing about you is sent anywhere except the product search itself (which fetches public store prices) and the PDF checklist email, which only goes to your own Gmail when you tap the Email PDF button.</p>
+    <p><strong>Your data stays yours:</strong> your list, watchlist and history live on your own server — no account, no sign-up, nothing shared with anyone.</p>
+  </footer>
+</main>
+
+<!-- Opening dialog: Shopping List Generator -->
+<div id="dialog-overlay" class="dialog-overlay" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+  <div class="dialog-card">
+    <h2 id="dialog-title">Shopping List Generator</h2>
+    <p class="dialog-sub">What would you like to do?</p>
+    <button id="dlg-list" class="dialog-choice" type="button">🛒 Add to weekly shopping list</button>
+    <button id="dlg-compare" class="dialog-choice" type="button">🔍 Compare prices</button>
+    <button id="dlg-existing" class="dialog-secondary" type="button">Existing list — <span id="dlg-existing-count">0 items</span> · <span id="dlg-existing-total">$0.00</span></button>
+    <button id="dlg-email" class="dialog-secondary" type="button">✉️ Email PDF checklist</button>
+    <p id="dlg-status" class="status"></p>
+    <button id="dlg-close" class="dialog-close" type="button">Close</button>
+  </div>
+</div>
+
+<!-- Duplicate warning -->
+<div id="dup-overlay" class="dialog-overlay" role="alertdialog" aria-modal="true" aria-labelledby="dup-title" hidden>
+  <div class="dialog-card dup-card">
+    <h2 id="dup-title">⚠️ Already on your list</h2>
+    <p id="dup-text"></p>
+    <button id="dup-see-list" class="dialog-choice" type="button">See my existing list</button>
+    <button id="dup-add-anyway" class="dialog-secondary" type="button">Add it anyway</button>
+    <button id="dup-cancel" class="dialog-close" type="button">Cancel</button>
+  </div>
+</div>
+
+<!-- Camera -->
+<div id="camera-overlay" class="dialog-overlay" role="dialog" aria-modal="true" aria-labelledby="camera-title" hidden>
+  <div class="dialog-card camera-card">
+    <h2 id="camera-title">Search by photo</h2>
+    <p class="dialog-sub">Point the camera at a product, barcode or shelf price tag.</p>
+    <p class="perm-note">📷 <strong>Why the camera?</strong> Only to photograph a product so the app can search its price. The camera turns on only when you tap the camera button — never on load, never in the background. Your photo stays on your device and is never uploaded or sent anywhere; only the barcode number (or the name you type) is used for the search. No microphone — the camera runs video-only.</p>
+    <video id="camera-video" autoplay playsinline muted></video>
+    <canvas id="camera-canvas" hidden></canvas>
+    <div class="camera-controls">
+      <button id="camera-snap" class="btn-primary" type="button">Take photo</button>
+      <button id="camera-flip" class="btn-secondary" type="button">Switch camera</button>
+      <button id="camera-close" class="dialog-close" type="button">Close</button>
+    </div>
+    <p id="camera-status" class="status"></p>
+    <div id="camera-manual" hidden>
+      <p>Couldn't read a barcode from the photo — type the product name instead (no guessing):</p>
+      <div class="search-row">
+        <input id="camera-name" type="text" placeholder="Product name…" aria-label="Product name">
+        <button id="camera-search-name" class="btn-primary" type="button">Search</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/vendor/index.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
