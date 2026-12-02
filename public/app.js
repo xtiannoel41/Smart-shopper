@@ -1,0 +1,517 @@
+// Smart Shopper — standalone frontend (vanilla JS, no framework).
+// Talks only to this server's /api. Prices shown here were fetched live
+// by the server at search time; a store with no live price shows
+// "No current price found".
+(function () {
+  'use strict';
+
+  const SHOPS = ['ALDI', 'Woolworths', 'Coles', 'IGA'];
+  const SHOP_COLOURS = { ALDI: '#1a3a6b', Woolworths: '#125430', Coles: '#e01f26', IGA: '#7a1f2b' };
+
+  const $ = (id) => document.getElementById(id);
+  const money = (n) => '$' + Number(n || 0).toFixed(2);
+
+  let mode = 'list'; // 'list' | 'compare'
+  let currentResults = null;
+  let pendingAdd = null;
+  let onListKeys = new Set();
+
+  async function api(path, opts) {
+    const res = await fetch(path, {
+      ...opts,
+      headers: { 'content-type': 'application/json', ...(opts && opts.headers ? opts.headers : {}) },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || ('Request failed: ' + res.status));
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  // ---------- Mode ----------
+  function setMode(m) {
+    mode = m;
+    $('mode-list').classList.toggle('active', m === 'list');
+    $('mode-compare').classList.toggle('active', m === 'compare');
+  }
+  $('mode-list').addEventListener('click', () => setMode('list'));
+  $('mode-compare').addEventListener('click', () => setMode('compare'));
+  $('dlg-list').addEventListener('click', () => { setMode('list'); closeDialog(); $('search-input').focus(); });
+  $('dlg-compare').addEventListener('click', () => { setMode('compare'); closeDialog(); $('search-input').focus(); });
+  $('dlg-close').addEventListener('click', closeDialog);
+  $('dlg-existing').addEventListener('click', () => { closeDialog(); $('list-section').scrollIntoView({ behavior: 'smooth' }); });
+  $('dlg-email').addEventListener('click', () => sendEmail($('dlg-status')));
+  $('email-pdf-btn').addEventListener('click', () => sendEmail($('list-status')));
+
+  function openDialog() { $('dialog-overlay').hidden = false; refreshDialogList(); }
+  function closeDialog() { $('dialog-overlay').hidden = true; }
+
+  async function refreshDialogList() {
+    try {
+      const data = await api('/api/list');
+      const count = data.items.length;
+      $('dlg-existing-count').textContent = count + (count === 1 ? ' item' : ' items');
+      $('dlg-existing-total').textContent = money(data.total);
+    } catch (_) { /* dialog still works without the count */ }
+  }
+
+  // ---------- Search ----------
+  async function doSearch(query) {
+    query = (query || $('search-input').value || '').trim();
+    if (!query) return;
+    $('search-input').value = query;
+    const started = Date.now();
+    $('search-status').textContent = 'Checking live prices at Woolworths, Coles, ALDI and IGA…';
+    $('search-status').className = 'status';
+    $('search-btn').disabled = true;
+    const timer = setInterval(() => {
+      $('search-status').textContent = 'Checking live prices… ' + Math.round((Date.now() - started) / 1000) + 's';
+    }, 500);
+    try {
+      const result = await api('/api/search?q=' + encodeURIComponent(query));
+      clearInterval(timer);
+      $('search-btn').disabled = false;
+      const secs = ((Date.now() - started) / 1000).toFixed(1);
+      $('search-status').textContent = 'Prices checked live at ' + new Date(result.fetchedAt).toLocaleTimeString('en-AU') + ' (' + secs + 's)';
+      currentResults = result;
+      renderResults(result);
+      renderRecent();
+      renderHistory();
+    } catch (e) {
+      clearInterval(timer);
+      $('search-btn').disabled = false;
+      $('search-status').textContent = 'Search failed: ' + e.message;
+      $('search-status').className = 'status error';
+    }
+  }
+
+  $('search-btn').addEventListener('click', () => doSearch());
+  $('search-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+
+  function renderResults(result) {
+    const verdictEl = $('verdict');
+    if (result.verdict) {
+      verdictEl.hidden = false;
+      verdictEl.innerHTML =
+        '<h2>Buy it at ' + esc(result.verdict.store) + ' — ' + money(result.verdict.price) + '</h2>' +
+        '<p>' + esc(result.verdict.productName) +
+        (result.verdict.savingVsMostExpensive > 0
+          ? ' · saves ' + money(result.verdict.savingVsMostExpensive) + ' vs the dearest like-for-like price'
+          : '') + '</p>';
+    } else {
+      verdictEl.hidden = true;
+    }
+
+    const box = $('results');
+    box.innerHTML = '';
+    for (const t of result.tickets) {
+      const card = document.createElement('div');
+      if (t.product) {
+        const key = t.store + '|' + t.product.name.toLowerCase();
+        const onList = onListKeys.has(key);
+        const p = t.product;
+        card.className = 'ticket' + (result.verdict && result.verdict.store === t.store ? ' cheapest' : '') + (t.comparable === false ? ' not-comparable' : '');
+        card.tabIndex = 0;
+        card.setAttribute('role', 'button');
+        card.innerHTML =
+          '<div class="ticket-head"><span><span class="store-dot" style="background:' + (SHOP_COLOURS[t.store] || '#666') + '"></span>' +
+          '<span class="store-name">' + esc(t.store) + '</span></span>' +
+          '<span class="add-state">' + (onList ? '✓ On your ' + esc(t.store) + ' list' : '＋ Tap to add') + '</span></div>' +
+          '<div class="product-name">' + esc(p.name) + '</div>' +
+          '<div class="price">' + money(p.price) + '</div>' +
+          (p.wasPrice ? '<div class="was">was ' + money(p.wasPrice) + '</div>' : '') +
+          (p.promoPct ? '<span class="promo-badge">' + p.promoPct + '% OFF · was ' + money(p.wasPrice) + ', now ' + money(p.price) + '</span>' : '') +
+          (result.verdict && result.verdict.store === t.store ? '<span class="cheapest-badge">Cheapest</span>' : '') +
+          (t.comparable === false ? '<span class="size-flag">Different size — not compared</span>' : '') +
+          (p.unitPrice ? '<div class="was">' + esc(p.unitPrice) + '</div>' : '') +
+          '<div class="source">Source: <a href="' + esc(t.sourceUrl) + '" target="_blank" rel="noopener">' + esc(t.source) + '</a></div>';
+        card.addEventListener('click', (ev) => { if (ev.target.tagName !== 'A') addFromTicket(t); });
+        card.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') addFromTicket(t); });
+      } else {
+        card.className = 'ticket empty';
+        card.innerHTML =
+          '<div class="ticket-head"><span><span class="store-dot" style="background:' + (SHOP_COLOURS[t.store] || '#666') + '"></span>' +
+          '<span class="store-name">' + esc(t.store) + '</span></span></div>' +
+          '<div class="product-name">No current price found</div>' +
+          '<div class="source">' + esc(t.note || 'No live price found for this product at search time.') + '</div>' +
+          (t.sourceUrl ? '<div class="source">Checked: <a href="' + esc(t.sourceUrl) + '" target="_blank" rel="noopener">' + esc(t.sourceUrl) + '</a></div>' : '');
+      }
+      box.appendChild(card);
+    }
+
+    // Alternatives
+    const altBox = $('alternatives');
+    if (result.alternatives && result.alternatives.length) {
+      altBox.hidden = false;
+      const list = $('alternatives-list');
+      list.innerHTML = '';
+      for (const a of result.alternatives) {
+        const row = document.createElement('div');
+        row.className = 'alt-card';
+        row.innerHTML = '<div><strong>' + esc(a.query) + '</strong><div class="alt-note">' + esc(a.note) + ' · ' + esc(a.brand) + '</div></div>';
+        const btn = document.createElement('button');
+        btn.className = 'btn-secondary';
+        btn.type = 'button';
+        btn.textContent = 'Check price';
+        btn.addEventListener('click', () => doSearch(a.query));
+        row.appendChild(btn);
+        list.appendChild(row);
+      }
+    } else {
+      altBox.hidden = true;
+    }
+  }
+
+  // ---------- Add to list / duplicates ----------
+  function pricesMapFromResults() {
+    const map = {};
+    if (!currentResults) return map;
+    for (const t of currentResults.tickets) {
+      if (t.product) map[t.store] = t.product.price;
+    }
+    return map;
+  }
+
+  function addFromTicket(ticket) {
+    const p = ticket.product;
+    if (!p) return;
+    const payload = {
+      name: p.name,
+      shop: ticket.store,
+      price: p.price,
+      wasPrice: p.wasPrice,
+      promoPct: p.promoPct,
+      onSpecial: p.onSpecial,
+      source: p.source,
+      sourceUrl: p.sourceUrl,
+      size: p.size,
+      prices: pricesMapFromResults(),
+    };
+    addToList(payload);
+  }
+
+  async function addToList(payload, addAnyway) {
+    try {
+      const data = await api('/api/list/add', { method: 'POST', body: JSON.stringify({ ...payload, addAnyway: Boolean(addAnyway) }) });
+      onListKeys.add(payload.shop + '|' + payload.name.toLowerCase());
+      pendingAdd = null;
+      renderList(data);
+      if (currentResults) renderResults(currentResults);
+      $('list-status').textContent = 'Added to your ' + payload.shop + ' list.';
+      $('list-status').className = 'status ok';
+    } catch (e) {
+      if (e.status === 409 && e.data && e.data.existing) {
+        pendingAdd = payload;
+        $('dup-text').textContent = '"' + payload.name + '" is already on your list under ' + e.data.existing.shop +
+          ' at ' + money(e.data.existing.price || 0) + '. Add it again, or keep the one you have?';
+        $('dup-overlay').hidden = false;
+      } else {
+        $('list-status').textContent = 'Could not add: ' + e.message;
+        $('list-status').className = 'status error';
+      }
+    }
+  }
+
+  $('dup-see-list').addEventListener('click', () => { $('dup-overlay').hidden = true; $('list-section').scrollIntoView({ behavior: 'smooth' }); });
+  $('dup-cancel').addEventListener('click', () => { $('dup-overlay').hidden = true; pendingAdd = null; });
+  $('dup-add-anyway').addEventListener('click', () => {
+    $('dup-overlay').hidden = true;
+    if (pendingAdd) addToList(pendingAdd, true);
+  });
+
+  // ---------- List rendering ----------
+  async function loadList() {
+    try {
+      const data = await api('/api/list');
+      onListKeys = new Set(data.items.map((i) => i.shop + '|' + i.name.toLowerCase()));
+      renderList(data);
+    } catch (e) {
+      $('list-status').textContent = 'Could not load your list: ' + e.message;
+      $('list-status').className = 'status error';
+    }
+  }
+
+  function renderList(data) {
+    const groupsEl = $('list-groups');
+    groupsEl.innerHTML = '';
+    const totalEl = $('list-total');
+    if (!data.items.length) {
+      groupsEl.innerHTML = '<p class="status">Your list is empty — search a product and tap a price to add it.</p>';
+      totalEl.hidden = true;
+      refreshDialogList();
+      return;
+    }
+    for (const shop of SHOPS) {
+      const g = data.byShop[shop];
+      if (!g || !g.items.length) continue;
+      const group = document.createElement('div');
+      group.className = 'shop-group';
+      const cheapestShop = Object.entries(data.singleStoreTotals || {}).sort((a, b) => a[1] - b[1])[0];
+      group.innerHTML = '<h3><span><span class="store-dot" style="background:' + (SHOP_COLOURS[shop] || '#666') + '"></span>' + esc(shop) +
+        '</span><span class="subtotal">Subtotal ' + money(g.subtotal) + '</span></h3>';
+      for (const item of g.items) {
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        const cheapestPriceShop = Object.entries(item.prices || {}).sort((a, b) => a[1] - b[1])[0];
+        let opts = '';
+        for (const s of SHOPS) {
+          const price = item.prices && typeof item.prices[s] === 'number' ? ' — ' + money(item.prices[s]) : '';
+          const tag = cheapestPriceShop && cheapestPriceShop[0] === s ? ' (cheapest)' : '';
+          opts += '<option value="' + s + '"' + (s === item.shop ? ' selected' : '') + '>Move to ' + s + price + tag + '</option>';
+        }
+        row.innerHTML =
+          '<span class="item-name">' + esc(item.name) + (item.qty > 1 ? ' ×' + item.qty : '') + '</span>' +
+          (item.promoPct ? '<span class="special-tag">' + item.promoPct + '% off</span>' : '') +
+          '<span class="item-price">' + money((item.price || 0) * (item.qty || 1)) + '</span>' +
+          '<select aria-label="Move to shop">' + opts + '</select>' +
+          '<button class="remove-btn" type="button" title="Remove" aria-label="Remove">✕</button>';
+        row.querySelector('select').addEventListener('change', async (ev) => {
+          const to = ev.target.value;
+          if (to === item.shop) return;
+          try {
+            const d = await api('/api/list/move', { method: 'POST', body: JSON.stringify({ id: item.id, shop: to }) });
+            renderList(d);
+            $('list-status').textContent = 'Moved to ' + to + (d.cheapestShop && d.cheapestShop !== to ? ' — cheapest is ' + d.cheapestShop + '.' : '.');
+            $('list-status').className = 'status ok';
+          } catch (e) {
+            $('list-status').textContent = 'Could not move: ' + e.message;
+            $('list-status').className = 'status error';
+          }
+        });
+        row.querySelector('.remove-btn').addEventListener('click', async () => {
+          try {
+            const d = await api('/api/list/remove', { method: 'POST', body: JSON.stringify({ id: item.id }) });
+            onListKeys.delete(item.shop + '|' + item.name.toLowerCase());
+            renderList(d);
+            if (currentResults) renderResults(currentResults);
+          } catch (e) {
+            $('list-status').textContent = 'Could not remove: ' + e.message;
+            $('list-status').className = 'status error';
+          }
+        });
+        group.appendChild(row);
+      }
+      groupsEl.appendChild(group);
+    }
+    totalEl.hidden = false;
+    totalEl.innerHTML = 'List total: ' + money(data.total) +
+      (data.saving > 0 ? '<span class="saving">Saving ' + money(data.saving) + ' vs buying everything at one store</span>' : '');
+    refreshDialogList();
+  }
+
+  // ---------- Email PDF ----------
+  async function sendEmail(statusEl) {
+    statusEl.textContent = 'Building your PDF checklist…';
+    statusEl.className = 'status';
+    try {
+      const res = await fetch('/api/email-checklist', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 409 && data.configured === false) {
+          statusEl.innerHTML = 'Email isn\'t set up on this copy yet (SMTP not configured). ' +
+            '<a href="/api/email-checklist/pdf">Download the PDF checklist instead</a>.';
+          statusEl.className = 'status error';
+        } else {
+          statusEl.textContent = 'Email failed: ' + (data.error || res.status);
+          statusEl.className = 'status error';
+        }
+        return;
+      }
+      statusEl.textContent = '✓ Emailed to ' + data.to + ' at ' + new Date(data.at).toLocaleTimeString('en-AU') + '.';
+      statusEl.className = 'status ok';
+    } catch (e) {
+      statusEl.textContent = 'Email failed: ' + e.message;
+      statusEl.className = 'status error';
+    }
+  }
+
+  // ---------- Watchlist / recent / history ----------
+  async function renderWatchlist() {
+    try {
+      const data = await api('/api/watchlist');
+      const ul = $('watchlist');
+      ul.innerHTML = '';
+      for (const w of data.items) {
+        const li = document.createElement('li');
+        li.innerHTML = '<span>' + esc(w.query) + '</span>';
+        const go = document.createElement('button');
+        go.type = 'button'; go.textContent = 'Check now';
+        go.addEventListener('click', () => doSearch(w.query));
+        const del = document.createElement('button');
+        del.type = 'button'; del.textContent = '✕';
+        del.addEventListener('click', async () => {
+          await api('/api/watchlist/remove', { method: 'POST', body: JSON.stringify({ id: w.id }) });
+          renderWatchlist();
+        });
+        li.appendChild(go);
+        li.appendChild(del);
+        ul.appendChild(li);
+      }
+      if (!data.items.length) ul.innerHTML = '<li>Nothing watched yet.</li>';
+    } catch (_) { /* non-critical */ }
+  }
+
+  $('watch-add-btn').addEventListener('click', async () => {
+    const q = $('watch-input').value.trim();
+    if (!q) return;
+    await api('/api/watchlist/add', { method: 'POST', body: JSON.stringify({ query: q }) });
+    $('watch-input').value = '';
+    renderWatchlist();
+  });
+
+  async function renderRecent() {
+    try {
+      const data = await api('/api/recent');
+      const ul = $('recent-list');
+      ul.innerHTML = '';
+      for (const q of data.items.slice(0, 8)) {
+        const li = document.createElement('li');
+        li.innerHTML = '<span>' + esc(q) + '</span>';
+        const go = document.createElement('button');
+        go.type = 'button'; go.textContent = 'Search again';
+        go.addEventListener('click', () => doSearch(q));
+        li.appendChild(go);
+        ul.appendChild(li);
+      }
+      if (!data.items.length) ul.innerHTML = '<li>No searches yet.</li>';
+    } catch (_) { /* non-critical */ }
+  }
+
+  async function renderHistory() {
+    try {
+      const data = await api('/api/history');
+      const ul = $('history-list');
+      ul.innerHTML = '';
+      for (const h of data.items.slice(0, 8)) {
+        const cheapest = (h.tickets || []).filter((t) => t.price != null).sort((a, b) => a.price - b.price)[0];
+        const li = document.createElement('li');
+        li.innerHTML = '<span>' + esc(h.query) + ' — ' + new Date(h.fetchedAt).toLocaleString('en-AU') +
+          (cheapest ? ' · cheapest ' + esc(cheapest.store) + ' ' + money(cheapest.price) : ' · no price found') + '</span>';
+        const go = document.createElement('button');
+        go.type = 'button'; go.textContent = 'Re-check';
+        go.addEventListener('click', () => doSearch(h.query));
+        li.appendChild(go);
+        ul.appendChild(li);
+      }
+      if (!data.items.length) ul.innerHTML = '<li>No price checks yet.</li>';
+    } catch (_) { /* non-critical */ }
+  }
+
+  // ---------- Camera ----------
+  // PERMISSIONS: the camera is the ONLY device permission this app ever
+  // asks for, and only when the user taps the camera button (openCamera is
+  // called from that button's click handler — never on load, never in the
+  // background). Video only: audio is explicitly false, so no microphone.
+  // The photo is drawn to a canvas and decoded on-device (ZXing, vendored
+  // locally); it is never uploaded or sent anywhere. No location,
+  // contacts, notifications or any other permission is ever requested.
+  let cameraStream = null;
+  let facingMode = 'user';
+
+  $('camera-btn').addEventListener('click', openCamera);
+  $('camera-close').addEventListener('click', closeCamera);
+  $('camera-flip').addEventListener('click', async () => {
+    facingMode = facingMode === 'user' ? 'environment' : 'user';
+    await startCamera();
+  });
+  $('camera-snap').addEventListener('click', capturePhoto);
+  $('camera-search-name').addEventListener('click', () => {
+    const name = $('camera-name').value.trim();
+    if (!name) return;
+    closeCamera();
+    doSearch(name);
+  });
+
+  async function openCamera() {
+    $('camera-overlay').hidden = false;
+    $('camera-manual').hidden = true;
+    $('camera-status').textContent = '';
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      $('camera-status').textContent = 'This device/browser has no camera access. Type the product name instead.';
+      $('camera-status').className = 'status error';
+      $('camera-manual').hidden = false;
+      return;
+    }
+    await startCamera();
+  }
+
+  async function startCamera() {
+    stopCameraStream();
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      $('camera-video').srcObject = cameraStream;
+      $('camera-status').textContent = facingMode === 'user' ? 'Front camera — point it at the product or barcode.' : 'Back camera — point it at the product or barcode.';
+      $('camera-status').className = 'status';
+    } catch (e) {
+      $('camera-status').textContent = 'Camera unavailable: ' + e.message + '. Type the product name instead.';
+      $('camera-status').className = 'status error';
+      $('camera-manual').hidden = false;
+    }
+  }
+
+  function stopCameraStream() {
+    if (cameraStream) {
+      cameraStream.getTracks().forEach((t) => t.stop());
+      cameraStream = null;
+    }
+  }
+
+  function closeCamera() {
+    stopCameraStream();
+    $('camera-overlay').hidden = true;
+  }
+
+  async function capturePhoto() {
+    const video = $('camera-video');
+    if (!video.videoWidth) {
+      $('camera-status').textContent = 'Camera is not ready yet — try again in a second.';
+      return;
+    }
+    const canvas = $('camera-canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext('2d').drawImage(video, 0, 0);
+    $('camera-status').textContent = 'Reading the photo…';
+    let barcode = null;
+    try {
+      if (window.ZXing && ZXing.BrowserMultiFormatReader) {
+        const reader = new ZXing.BrowserMultiFormatReader();
+        const result = await Promise.race([
+          reader.decodeFromImage(canvas),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000)),
+        ]);
+        barcode = result && result.getText ? result.getText() : null;
+      }
+    } catch (_) {
+      barcode = null; // no barcode readable — never guess from the photo
+    }
+    if (barcode) {
+      $('camera-status').textContent = 'Barcode found: ' + barcode + ' — searching…';
+      $('camera-status').className = 'status ok';
+      closeCamera();
+      doSearch(barcode);
+    } else {
+      $('camera-status').textContent = 'No barcode read from the photo. Type the product name — the app never guesses from a photo.';
+      $('camera-status').className = 'status error';
+      $('camera-manual').hidden = false;
+      $('camera-name').focus();
+    }
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // ---------- Init ----------
+  loadList();
+  renderWatchlist();
+  renderRecent();
+  renderHistory();
+  openDialog();
+})();
