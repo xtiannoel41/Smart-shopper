@@ -100,6 +100,9 @@ main { max-width: 960px; margin: 0 auto; padding: 16px; }
   padding: 8px 14px;
   cursor: pointer;
 }
+.auto-add-toggle { display: flex; align-items: center; gap: 8px; margin: 10px 2px 0; color: var(--text); font-weight: 600; cursor: pointer; }
+.auto-add-toggle input { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; margin: 0; }
+
 .status { color: var(--muted); min-height: 1.2em; margin: 8px 2px; }
 .status.error { color: var(--danger); font-weight: 700; }
 .status.ok { color: var(--accent-dark); font-weight: 700; }
