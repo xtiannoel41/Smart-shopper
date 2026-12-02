@@ -72,8 +72,41 @@ function listTotals(list) {
 app.get('/api/search', async (req, res) => {
   const query = String(req.query.q || '').trim();
   if (!query) return res.status(400).json({ error: 'Missing search query (?q=...)' });
+  // Auto-add is ON by default; the app sends autoAdd=0 when the user
+  // switches the "Auto-add cheapest to list" toggle off.
+  const autoAddParam = String(req.query.autoAdd ?? '1').toLowerCase();
+  const autoAddOn = autoAddParam !== '0' && autoAddParam !== 'false' && autoAddParam !== 'off';
   try {
     const result = await searchAll(query);
+    // Auto-add the cheapest (verdict) item to the list, honouring the
+    // same duplicate guard as a manual add: a similar item already on
+    // the list is never added twice — the response says so instead.
+    result.autoAdd = { status: 'none' };
+    if (autoAddOn && result.verdict) {
+      const ticket = result.tickets.find((t) => t.store === result.verdict.store);
+      if (ticket && ticket.product) {
+        const prices = {};
+        for (const t of result.tickets) if (t.product) prices[t.store] = t.product.price;
+        const p = ticket.product;
+        const out = tryAddItem({
+          name: p.name,
+          shop: ticket.store,
+          price: p.price,
+          wasPrice: p.wasPrice,
+          promoPct: p.promoPct,
+          onSpecial: p.onSpecial,
+          source: p.source,
+          sourceUrl: p.sourceUrl,
+          size: p.size,
+          prices,
+        }, false);
+        if (out.ok) {
+          result.autoAdd = { status: 'added', name: out.item.name, shop: out.item.shop, price: out.item.price };
+        } else if (out.duplicate) {
+          result.autoAdd = { status: 'already', name: p.name, existingShop: out.existing.shop, existingName: out.existing.name, existingPrice: out.existing.price };
+        }
+      }
+    }
     // Recent searches + price history (labelled with the fetch time).
     const d = store.data;
     d.recent = [query, ...d.recent.filter((r) => r.toLowerCase() !== query.toLowerCase())].slice(0, 10);
@@ -101,24 +134,16 @@ app.get('/api/search', async (req, res) => {
 });
 
 // ---------- Shopping list ----------
-app.get('/api/list', (req, res) => {
-  res.json({ items: store.data.list, ...listTotals(store.data.list) });
-});
-
-app.post('/api/list/add', (req, res) => {
-  const { name, shop, price, wasPrice, promoPct, onSpecial, source, sourceUrl, size, prices, qty } = req.body || {};
-  if (!name || !String(name).trim()) return res.status(400).json({ error: 'Item name is required' });
+// Shared by POST /api/list/add and the search auto-add. Returns
+// { ok, item } on success, { duplicate, existing, score } when a
+// similar item is already on the list, or { error } when invalid.
+function tryAddItem(fields, addAnyway) {
+  const { name, shop, price, wasPrice, promoPct, onSpecial, source, sourceUrl, size, prices, qty } = fields || {};
+  if (!name || !String(name).trim()) return { error: 'Item name is required' };
   const targetShop = SHOPS.includes(shop) ? shop : 'Woolworths';
   const d = store.data;
   const similar = findSimilarItem(d.list, name);
-  if (similar && !req.body.addAnyway) {
-    return res.status(409).json({
-      error: 'duplicate',
-      message: `Already on your list`,
-      existing: similar.item,
-      score: similar.score,
-    });
-  }
+  if (similar && !addAnyway) return { duplicate: true, existing: similar.item, score: similar.score };
   const item = {
     id: store.uid(),
     name: String(name).trim(),
@@ -136,7 +161,25 @@ app.post('/api/list/add', (req, res) => {
   };
   d.list.push(item);
   store.save();
-  res.status(201).json({ added: item, ...listTotals(d.list) });
+  return { ok: true, item };
+}
+
+app.get('/api/list', (req, res) => {
+  res.json({ items: store.data.list, ...listTotals(store.data.list) });
+});
+
+app.post('/api/list/add', (req, res) => {
+  const out = tryAddItem(req.body || {}, Boolean(req.body && req.body.addAnyway));
+  if (out.error) return res.status(400).json({ error: out.error });
+  if (out.duplicate) {
+    return res.status(409).json({
+      error: 'duplicate',
+      message: `Already on your list`,
+      existing: out.existing,
+      score: out.score,
+    });
+  }
+  res.status(201).json({ added: out.item, ...listTotals(store.data.list) });
 });
 
 app.post('/api/list/move', (req, res) => {
