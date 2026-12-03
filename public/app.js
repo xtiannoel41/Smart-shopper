@@ -436,9 +436,11 @@
   // asks for, and only when the user taps the camera button (openCamera is
   // called from that button's click handler — never on load, never in the
   // background). Video only: audio is explicitly false, so no microphone.
-  // The photo is drawn to a canvas and decoded on-device (ZXing, vendored
-  // locally); it is never uploaded or sent anywhere. No location,
-  // contacts, notifications or any other permission is ever requested.
+  // The photo is drawn to a canvas and decoded on-device (barcode reader
+  // and, when no barcode is found, the TensorFlow.js COCO-SSD object
+  // identifier — both vendored locally); it is never uploaded or sent
+  // anywhere. No location, contacts, notifications or any other
+  // permission is ever requested.
   let cameraStream = null;
   let facingMode = 'user';
 
@@ -644,6 +646,60 @@
     doSearch(barcode);
   }
 
+  // ---------- Object identification (on-device only) ----------
+  // TensorFlow.js + COCO-SSD, loaded lazily — only when a photo has no
+  // readable barcode, and never on page load. The scripts and the model
+  // files are served from this server (/vendor/tfjs, /vendor/coco-ssd,
+  // /model/coco-ssd); nothing is fetched from a CDN and the photo is
+  // never uploaded — inference runs entirely on the device.
+  let objectModel = undefined; // undefined = not loaded yet
+  let objectModelLoading = null;
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('Could not load ' + src));
+      document.head.appendChild(s);
+    });
+  }
+
+  async function getObjectModel() {
+    if (objectModel !== undefined) return objectModel;
+    if (objectModelLoading) return objectModelLoading;
+    objectModelLoading = (async () => {
+      try {
+        if (!window.tf) await loadScript('/vendor/tfjs/tf.min.js');
+        if (!window.cocoSsd) await loadScript('/vendor/coco-ssd/coco-ssd.min.js');
+        objectModel = await window.cocoSsd.load({ modelUrl: '/model/coco-ssd/model.json' });
+      } catch (_) {
+        objectModel = null;
+      }
+      return objectModel;
+    })();
+    return objectModelLoading;
+  }
+
+  // Identify the most prominent object in the photo. Returns the label
+  // (e.g. "apple") when the top prediction is confident (>= 0.5),
+  // otherwise null. The label is only ever suggested — never searched
+  // automatically.
+  async function identifyObject(canvas) {
+    const model = await getObjectModel();
+    if (!model) return null;
+    try {
+      const predictions = await Promise.race([
+        model.detect(canvas),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 20000)),
+      ]);
+      if (predictions && predictions.length && predictions[0].score >= 0.5) {
+        return predictions[0].class;
+      }
+    } catch (_) { /* no confident identification */ }
+    return null;
+  }
+
   async function capturePhoto() {
     const video = $('camera-video');
     if (!video.videoWidth) {
@@ -674,10 +730,23 @@
     if (barcode) {
       onBarcodeFound(barcode);
     } else {
-      $('camera-status').textContent = 'No barcode read from the photo. Type the product name — the app never guesses from a photo.';
-      $('camera-status').className = 'status error';
-      $('camera-manual').hidden = false;
-      $('camera-name').focus();
+      // No barcode — try identifying the object in the photo instead.
+      // The label is only suggested; the user always confirms by
+      // tapping Search (or types a different name).
+      $('camera-status').textContent = 'No barcode found — checking what the object is…';
+      $('camera-status').className = 'status';
+      const label = await identifyObject(canvas);
+      if (label) {
+        $('camera-status').textContent = 'Looks like: ' + label + ' — tap Search to check prices, or type a different name.';
+        $('camera-status').className = 'status ok';
+        $('camera-manual').hidden = false;
+        $('camera-name').value = label;
+      } else {
+        $('camera-status').textContent = 'No barcode read from the photo. Type the product name — the app never guesses from a photo.';
+        $('camera-status').className = 'status error';
+        $('camera-manual').hidden = false;
+        $('camera-name').focus();
+      }
       startLiveScan();
     }
   }
