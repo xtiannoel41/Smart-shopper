@@ -35,13 +35,16 @@ from the supermarkets' own public pages at search time.
   and its shop, with an "Add it anyway" option.
 - **Camera search** — front camera by default, with a switch to the back
   camera. It reads barcodes only (it cannot identify a product from a
-  photo of the object itself). While the camera is open it scans live,
-  trying a frame every moment, so it catches a sharp frame while you hold
-  the product steady — one blurry still no longer means a miss. "Take
-  photo" also retries the shot through enhanced versions (contrast boost,
-  enlargement, centre crop, inverted) for small or dim barcodes. If it
-  still can't read one, it asks you to type the product name. It never
-  guesses a product from a photo.
+  photo of the object itself). It uses the phone's built-in barcode
+  detector first (Chrome on Android), which reads real photos — curved
+  bottles, sideways barcodes, glare — with the ZXing reader as fallback
+  where the built-in detector isn't available. While the camera is open
+  it scans live, trying a frame every moment, so it catches a sharp frame
+  while you hold the product steady. "Take photo" also retries the shot
+  through enhanced versions (contrast boost, enlargement, centre crop,
+  inverted) for small or dim barcodes. If it still can't read one, it
+  asks you to type the product name. It never guesses a product from a
+  photo.
 - **Light theme** — light background, dark text, big clear text, green
   accent, big rounded tiles.
 
