@@ -477,8 +477,9 @@
         audio: false,
       });
       $('camera-video').srcObject = cameraStream;
-      $('camera-status').textContent = facingMode === 'user' ? 'Front camera — point it at the product or barcode.' : 'Back camera — point it at the product or barcode.';
+      $('camera-status').textContent = facingMode === 'user' ? 'Front camera — hold the barcode steady, it scans live.' : 'Back camera — hold the barcode steady, it scans live.';
       $('camera-status').className = 'status';
+      startLiveScan();
     } catch (e) {
       $('camera-status').textContent = 'Camera unavailable: ' + e.message + '. Type the product name instead.';
       $('camera-status').className = 'status error';
@@ -494,8 +495,118 @@
   }
 
   function closeCamera() {
+    stopLiveScan();
     stopCameraStream();
     $('camera-overlay').hidden = true;
+  }
+
+  // ---------- Barcode reading (on-device only) ----------
+  // The photo is decoded on-device (ZXing, vendored locally); it is never
+  // uploaded or sent anywhere. Two upgrades over a single still read:
+  // (1) live scan — while the camera is open, frames are tried every
+  // ~600ms, so a sharp frame is caught while the product is held steady.
+  // That is what fixes a blurry still: no enhancement can restore bars
+  // that blur has smeared away, but a live feed will produce a sharp
+  // frame the moment the camera settles. (2) on "Take photo", the shot
+  // is retried through enhanced versions (contrast boost, enlargement,
+  // centre crop, inverted), which help small, dim or low-contrast
+  // barcodes — not blur.
+  let liveScanTimer = null;
+  let liveScanBusy = false;
+
+  function makeReader() {
+    if (window.ZXing && ZXing.BrowserMultiFormatReader) {
+      const hints = new Map();
+      if (ZXing.DecodeHintType && ZXing.DecodeHintType.TRY_HARDER !== undefined) {
+        hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      }
+      return new ZXing.BrowserMultiFormatReader(hints);
+    }
+    return null;
+  }
+
+  async function tryDecode(canvas) {
+    const reader = makeReader();
+    if (!reader) return null;
+    try {
+      const result = await Promise.race([
+        reader.decodeFromImage(canvas),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000)),
+      ]);
+      return result && result.getText ? result.getText() : null;
+    } catch (_) {
+      return null; // no barcode in this frame — never guess from the photo
+    }
+  }
+
+  function processCanvas(src, mode) {
+    const w = src.width, h = src.height;
+    const out = document.createElement('canvas');
+    const ctx = out.getContext('2d');
+    if (mode === 'upscale') {
+      out.width = w * 2; out.height = h * 2;
+      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(src, 0, 0, out.width, out.height);
+      return out;
+    }
+    if (mode === 'crop') {
+      const cw = Math.floor(w * 0.6), ch = Math.floor(h * 0.6);
+      out.width = w; out.height = h;
+      ctx.drawImage(src, (w - cw) / 2, (h - ch) / 2, cw, ch, 0, 0, w, h);
+      return out;
+    }
+    if (mode === 'invert') {
+      out.width = w; out.height = h;
+      ctx.filter = 'invert(1)';
+      ctx.drawImage(src, 0, 0);
+      return out;
+    }
+    // 'contrast': grayscale + contrast stretch
+    out.width = w; out.height = h;
+    ctx.drawImage(src, 0, 0);
+    const img = ctx.getImageData(0, 0, w, h);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      let v = (g - 128) * 1.7 + 128;
+      v = v < 0 ? 0 : v > 255 ? 255 : v;
+      d[i] = d[i + 1] = d[i + 2] = v;
+    }
+    ctx.putImageData(img, 0, 0);
+    return out;
+  }
+
+  function startLiveScan() {
+    stopLiveScan();
+    liveScanTimer = setInterval(async () => {
+      if (liveScanBusy || $('camera-overlay').hidden) return;
+      const video = $('camera-video');
+      if (!video.videoWidth) return;
+      liveScanBusy = true;
+      try {
+        const c = document.createElement('canvas');
+        const scale = Math.min(1, 960 / video.videoWidth);
+        c.width = Math.max(1, Math.floor(video.videoWidth * scale));
+        c.height = Math.max(1, Math.floor(video.videoHeight * scale));
+        c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+        const barcode = await tryDecode(c);
+        if (barcode) onBarcodeFound(barcode);
+      } catch (_) { /* keep scanning */ }
+      liveScanBusy = false;
+    }, 600);
+  }
+
+  function stopLiveScan() {
+    if (liveScanTimer) { clearInterval(liveScanTimer); liveScanTimer = null; }
+    liveScanBusy = false;
+  }
+
+  function onBarcodeFound(barcode) {
+    stopLiveScan();
+    $('camera-status').textContent = 'Barcode found: ' + barcode + ' — searching…';
+    $('camera-status').className = 'status ok';
+    closeCamera();
+    doSearch(barcode);
   }
 
   async function capturePhoto() {
@@ -504,34 +615,35 @@
       $('camera-status').textContent = 'Camera is not ready yet — try again in a second.';
       return;
     }
+    stopLiveScan();
     const canvas = $('camera-canvas');
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
     canvas.getContext('2d').drawImage(video, 0, 0);
-    $('camera-status').textContent = 'Reading the photo…';
+    $('camera-status').textContent = 'Reading the photo… trying enhanced versions…';
+    // Try the raw photo first, then enhanced versions — they help small,
+    // dim or low-contrast barcodes. Blur itself is handled by the live
+    // scan catching a sharp frame.
     let barcode = null;
-    try {
-      if (window.ZXing && ZXing.BrowserMultiFormatReader) {
-        const reader = new ZXing.BrowserMultiFormatReader();
-        const result = await Promise.race([
-          reader.decodeFromImage(canvas),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000)),
-        ]);
-        barcode = result && result.getText ? result.getText() : null;
-      }
-    } catch (_) {
-      barcode = null; // no barcode readable — never guess from the photo
+    const variants = [
+      canvas,
+      processCanvas(canvas, 'contrast'),
+      processCanvas(canvas, 'upscale'),
+      processCanvas(canvas, 'crop'),
+      processCanvas(canvas, 'invert'),
+    ];
+    for (const v of variants) {
+      barcode = await tryDecode(v);
+      if (barcode) break;
     }
     if (barcode) {
-      $('camera-status').textContent = 'Barcode found: ' + barcode + ' — searching…';
-      $('camera-status').className = 'status ok';
-      closeCamera();
-      doSearch(barcode);
+      onBarcodeFound(barcode);
     } else {
       $('camera-status').textContent = 'No barcode read from the photo. Type the product name — the app never guesses from a photo.';
       $('camera-status').className = 'status error';
       $('camera-manual').hidden = false;
       $('camera-name').focus();
+      startLiveScan();
     }
   }
 
