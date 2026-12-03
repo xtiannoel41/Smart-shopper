@@ -501,18 +501,47 @@
   }
 
   // ---------- Barcode reading (on-device only) ----------
-  // The photo is decoded on-device (ZXing, vendored locally); it is never
-  // uploaded or sent anywhere. Two upgrades over a single still read:
-  // (1) live scan — while the camera is open, frames are tried every
-  // ~600ms, so a sharp frame is caught while the product is held steady.
-  // That is what fixes a blurry still: no enhancement can restore bars
-  // that blur has smeared away, but a live feed will produce a sharp
-  // frame the moment the camera settles. (2) on "Take photo", the shot
-  // is retried through enhanced versions (contrast boost, enlargement,
+  // The photo is decoded on-device; it is never uploaded or sent
+  // anywhere. The primary reader is the phone's built-in barcode
+  // detector (BarcodeDetector, Chrome on Android), which reads real
+  // photos — curved bottles, sideways barcodes, glare — far better
+  // than the ZXing JavaScript reader. ZXing (vendored locally, with
+  // TRY_HARDER) is the fallback where the built-in detector is not
+  // available. Two behaviours on top: (1) live scan — while the camera
+  // is open, frames are tried every ~600ms, so a sharp frame is caught
+  // while the product is held steady; (2) on "Take photo", the shot is
+  // retried through enhanced versions (contrast boost, enlargement,
   // centre crop, inverted), which help small, dim or low-contrast
-  // barcodes — not blur.
+  // barcodes.
   let liveScanTimer = null;
   let liveScanBusy = false;
+  let barcodeDetector = undefined; // undefined = not checked yet
+
+  async function getBarcodeDetector() {
+    if (barcodeDetector !== undefined) return barcodeDetector;
+    barcodeDetector = null;
+    try {
+      if ('BarcodeDetector' in window) {
+        const formats = await BarcodeDetector.getSupportedFormats();
+        const wanted = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf'];
+        const use = wanted.filter((f) => formats.includes(f));
+        if (use.length) barcodeDetector = new BarcodeDetector({ formats: use });
+      }
+    } catch (_) { barcodeDetector = null; }
+    return barcodeDetector;
+  }
+
+  // The phone's built-in detector, when available. Returns the barcode
+  // digits, or null. Never guesses — only a real detected code counts.
+  async function detectNative(source) {
+    const det = await getBarcodeDetector();
+    if (!det) return null;
+    try {
+      const codes = await det.detect(source);
+      if (codes && codes.length && codes[0].rawValue) return codes[0].rawValue;
+    } catch (_) { /* fall through to ZXing */ }
+    return null;
+  }
 
   function makeReader() {
     if (window.ZXing && ZXing.BrowserMultiFormatReader) {
@@ -526,6 +555,9 @@
   }
 
   async function tryDecode(canvas) {
+    // Built-in detector first — it reads real photos far better than ZXing.
+    const native = await detectNative(canvas);
+    if (native) return native;
     const reader = makeReader();
     if (!reader) return null;
     try {
@@ -584,6 +616,9 @@
       if (!video.videoWidth) return;
       liveScanBusy = true;
       try {
+        // Built-in detector reads straight from the live video (full frame).
+        const live = await detectNative(video);
+        if (live) { onBarcodeFound(live); return; }
         const c = document.createElement('canvas');
         const scale = Math.min(1, 960 / video.videoWidth);
         c.width = Math.max(1, Math.floor(video.videoWidth * scale));
