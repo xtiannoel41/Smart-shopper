@@ -665,16 +665,25 @@
     });
   }
 
+  function withTimeout(promise, ms) {
+    return Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))]);
+  }
+
+  // The model download has no natural end if the connection stalls, so
+  // it gets a 60-second cap — without one the camera dialog can sit on
+  // "checking what the object is…" forever. A failed load is retried on
+  // the next photo instead of being remembered as broken.
   async function getObjectModel() {
-    if (objectModel !== undefined) return objectModel;
+    if (objectModel) return objectModel;
     if (objectModelLoading) return objectModelLoading;
     objectModelLoading = (async () => {
       try {
         if (!window.tf) await loadScript('/vendor/tfjs/tf.min.js');
         if (!window.cocoSsd) await loadScript('/vendor/coco-ssd/coco-ssd.min.js');
-        objectModel = await window.cocoSsd.load({ modelUrl: '/model/coco-ssd/model.json' });
+        objectModel = await withTimeout(window.cocoSsd.load({ modelUrl: '/model/coco-ssd/model.json' }), 60000);
       } catch (_) {
         objectModel = null;
+        objectModelLoading = null; // retry on the next photo
       }
       return objectModel;
     })();
@@ -732,8 +741,12 @@
     } else {
       // No barcode — try identifying the object in the photo instead.
       // The label is only suggested; the user always confirms by
-      // tapping Search (or types a different name).
-      $('camera-status').textContent = 'No barcode found — checking what the object is…';
+      // tapping Search (or types a different name). Say plainly when
+      // the identifier itself is still downloading, so a slow mobile
+      // connection doesn't look like the app is stuck.
+      $('camera-status').textContent = objectModel
+        ? 'No barcode found — checking what the object is…'
+        : 'No barcode — downloading the object identifier (one-time, about 19MB)…';
       $('camera-status').className = 'status';
       const label = await identifyObject(canvas);
       if (label) {
