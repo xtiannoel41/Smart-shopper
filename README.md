@@ -34,8 +34,14 @@ from the supermarkets' own public pages at search time.
   similar one) pops a red "Already on your list" warning naming the item
   and its shop, with an "Add it anyway" option.
 - **Camera search** — front camera by default, with a switch to the back
-  camera. It tries to read a barcode from the photo; if it can't, it asks
-  you to type the product name. It never guesses a product from a photo.
+  camera. It reads barcodes only (it cannot identify a product from a
+  photo of the object itself). While the camera is open it scans live,
+  trying a frame every moment, so it catches a sharp frame while you hold
+  the product steady — one blurry still no longer means a miss. "Take
+  photo" also retries the shot through enhanced versions (contrast boost,
+  enlargement, centre crop, inverted) for small or dim barcodes. If it
+  still can't read one, it asks you to type the product name. It never
+  guesses a product from a photo.
 - **Light theme** — light background, dark text, big clear text, green
   accent, big rounded tiles.
 
