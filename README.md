@@ -34,17 +34,22 @@ from the supermarkets' own public pages at search time.
   similar one) pops a red "Already on your list" warning naming the item
   and its shop, with an "Add it anyway" option.
 - **Camera search** — front camera by default, with a switch to the back
-  camera. It reads barcodes only (it cannot identify a product from a
-  photo of the object itself). It uses the phone's built-in barcode
-  detector first (Chrome on Android), which reads real photos — curved
+  camera. It reads barcodes first, using the phone's built-in barcode
+  detector (Chrome on Android), which reads real photos — curved
   bottles, sideways barcodes, glare — with the ZXing reader as fallback
   where the built-in detector isn't available. While the camera is open
   it scans live, trying a frame every moment, so it catches a sharp frame
   while you hold the product steady. "Take photo" also retries the shot
   through enhanced versions (contrast boost, enlargement, centre crop,
-  inverted) for small or dim barcodes. If it still can't read one, it
-  asks you to type the product name. It never guesses a product from a
-  photo.
+  inverted) for small or dim barcodes. If no barcode can be read, it
+  identifies the object in the photo instead — TensorFlow.js + COCO-SSD,
+  running entirely on your device (the model is bundled with the app, so
+  no photo ever leaves the device and nothing is fetched from a cloud
+  service). If it recognises the object confidently (e.g. "apple"), it
+  shows "Looks like: apple" and fills in the product name for you to
+  confirm — it never searches automatically. If it can't identify the
+  object either, it asks you to type the product name. It never guesses
+  a product from a photo.
 - **Light theme** — light background, dark text, big clear text, green
   accent, big rounded tiles.
 
@@ -54,13 +59,13 @@ This is everything the app asks for, and why. Nothing else, ever.
 
 | Permission / data | Asked for? | Why / notes |
 | --- | --- | --- |
-| **Camera** | **Yes — only when you tap the 📷 button** | To photograph a product, barcode or shelf price tag so the app can search its price. The camera never turns on at load or in the background. The photo stays on your device and is never uploaded or sent anywhere — the barcode is read on your device, and only the barcode number (or the name you type) is used for the search. |
+| **Camera** | **Yes — only when you tap the 📷 button** | To photograph a product, barcode or shelf price tag so the app can search its price. The camera never turns on at load or in the background. The photo stays on your device and is never uploaded or sent anywhere — the barcode is read on your device, and if there is no barcode the object is identified on your device too (TensorFlow.js + COCO-SSD, bundled with the app). Only the barcode number (or the name you type — including a name the identifier suggests) is used for the search. |
 | **Microphone** | **No — never** | Camera runs video-only (`audio: false`). |
 | **Location** | **No — never** | No geolocation at all. Prices are checked store-wide, not by where you are. |
 | **Contacts** | **No — never** | |
 | **Notifications** | **No — never** | |
 | **Any other device permission** | **No — never** | No motion sensors, no Bluetooth, no files, nothing. |
-| **Analytics / tracking scripts / ads** | **None** | No analytics, no trackers, no ads, no third-party scripts. The page loads only files served from your own server (the barcode reader is bundled locally). |
+| **Analytics / tracking scripts / ads** | **None** | No analytics, no trackers, no ads, no third-party scripts. The page loads only files served from your own server (the barcode reader, TensorFlow.js, the COCO-SSD model and the object model files are all bundled locally). |
 | **What leaves your device** | Only two things | (1) The product search itself — your search words go to the four stores' own public pages so they can return their current prices. (2) The PDF checklist email — only to your own Gmail, only when you tap the Email PDF button. Nothing else is ever sent anywhere. |
 | **Your list &amp; history** | Stays on your server | Saved in `data/data.json` on your own server/device. No account, no sign-up, nothing shared with anyone. |
 
