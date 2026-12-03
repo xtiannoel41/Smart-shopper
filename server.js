@@ -16,11 +16,13 @@ const PORT = Number(process.env.PORT || 3000);
 // Privacy by construction: no analytics, no tracking scripts, no ads,
 // no third-party resources of any kind. The browser loads only files
 // served from this server (the barcode library is vendored locally under
-// /vendor). The only things that ever leave this server are (1) product
-// search queries sent to the four stores' own public pages, and (2) the
-// PDF checklist email, sent to the user's own address only when they tap
-// the Email PDF button. No location, contacts, microphone, notification
-// or any other permission is ever requested by the server or the page.
+// /vendor, as are TensorFlow.js and the COCO-SSD object model under
+// /vendor/tfjs, /vendor/coco-ssd and /model). The only things that ever
+// leave this server are (1) product search queries sent to the four
+// stores' own public pages, and (2) the PDF checklist email, sent to the
+// user's own address only when they tap the Email PDF button. No location,
+// contacts, microphone, notification or any other permission is ever
+// requested by the server or the page.
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
@@ -32,6 +34,12 @@ app.use(express.json({ limit: '2mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 // Barcode scanner library (vendored from node_modules, served locally).
 app.use('/vendor', express.static(path.join(__dirname, 'node_modules', '@zxing', 'library', 'umd')));
+// On-device object identification: TensorFlow.js + COCO-SSD, vendored
+// from node_modules and served locally. The model files live under
+// public/model/coco-ssd and are served by the static route above.
+// Nothing is fetched from a CDN at runtime.
+app.use('/vendor/tfjs', express.static(path.join(__dirname, 'node_modules', '@tensorflow', 'tfjs', 'dist')));
+app.use('/vendor/coco-ssd', express.static(path.join(__dirname, 'node_modules', '@tensorflow-models', 'coco-ssd', 'dist')));
 
 const SHOPS = ['ALDI', 'Woolworths', 'Coles', 'IGA'];
 
