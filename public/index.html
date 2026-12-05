@@ -40,8 +40,12 @@
   <section id="list-section" class="list-section">
     <div class="list-header">
       <h2>Your list by shop</h2>
-      <button id="email-pdf-btn" class="btn-secondary" type="button">Email PDF checklist</button>
+      <div class="list-actions">
+        <button id="finalize-btn" class="btn-primary" type="button" title="Re-check every item's price live and rebuild the list by cheapest shop">✓ Finalize the list</button>
+        <button id="email-pdf-btn" class="btn-secondary" type="button">Email PDF checklist</button>
+      </div>
     </div>
+    <p class="list-hint">Scan items all week to build the list — then tap <strong>Finalize the list</strong> before you shop to check every price fresh and sort it by cheapest shop.</p>
     <p id="list-status" class="status"></p>
     <div id="list-groups"></div>
     <div id="list-total" class="total-tile" hidden></div>
