@@ -201,6 +201,11 @@ main { max-width: 960px; margin: 0 auto; padding: 16px; }
 /* List */
 .list-section { margin-top: 24px; }
 .list-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.list-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.list-hint { color: var(--muted); font-size: 15px; margin: 8px 2px 0; }
+.pending-group { border: 2px dashed var(--border); box-shadow: none; }
+.pending-note { color: var(--muted); font-size: 15px; font-style: italic; }
+.pending-size { color: var(--muted); font-size: 15px; }
 .shop-group { background: var(--surface); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px 18px; margin-bottom: 14px; }
 .shop-group h3 { margin: 0 0 10px; font-size: 19px; display: flex; justify-content: space-between; }
 .shop-group h3 .subtotal { color: var(--muted); font-size: 16px; }
