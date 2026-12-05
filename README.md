@@ -24,6 +24,14 @@ from the supermarkets' own public pages at search time.
   Tapping any price in a search result adds it under that shop at that
   price. Each item can be moved to another shop, showing the other shops'
   prices.
+- **Scan all week, Finalize before you shop** — scanning a barcode (or
+  confirming a photographed product) adds it to the list fast, with no
+  price check — it sits under "To finalise" with no price yet. When
+  it's time to go shopping, **Finalize the list** re-checks every item
+  live at all four stores, moves each to its cheapest shop, refreshes
+  its price, and rebuilds the list grouped by shop. Items no store can
+  price stay on the list marked "No current price found" — nothing is
+  ever dropped. Finalize can be pressed again any time to refresh.
 - **Watchlist, recent searches, price history** — every check is labelled
   with the time it was fetched.
 - **"Shopping List Generator" dialog** — opens centred in the middle of the
@@ -181,6 +189,16 @@ public/
 - `GET /api/list` — the list, grouped by shop with subtotals and saving.
 - `POST /api/list/add` — add an item (`{name, shop, price, ...}`);
   returns `409` with the existing item on a duplicate.
+- `POST /api/list/scan-add` — fast scan-add (`{barcode}` or `{name}`):
+  resolves a barcode to a product name with one quick lookup and adds
+  the item unpriced (pending); the price and shop come from Finalize.
+  Refuses a mis-read barcode (`400`) and a barcode no store can match
+  (`404`); duplicates return `409` like `/api/list/add`.
+- `POST /api/list/finalize/start` — start a Finalize job: re-checks
+  every list item live at all four stores and rebuilds the list by
+  cheapest shop. Returns `{jobId, total}`.
+- `GET /api/list/finalize/status?id=...` — poll a Finalize job:
+  `{status, total, done, current, summary}`.
 - `POST /api/list/move` — move an item to another shop.
 - `POST /api/list/remove` — remove an item.
 - `GET /api/watchlist`, `POST /api/watchlist/add`, `POST /api/watchlist/remove`
