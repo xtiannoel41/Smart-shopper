@@ -5,7 +5,7 @@ require('dotenv').config();
 const path = require('path');
 const express = require('express');
 const store = require('./lib/store');
-const { searchAll } = require('./lib/prices');
+const { searchAll, resolveBarcode } = require('./lib/prices');
 const { findSimilarItem } = require('./lib/similar');
 const { buildChecklistPdf, listAsText } = require('./lib/pdf');
 const mailer = require('./lib/mailer');
@@ -107,6 +107,7 @@ app.get('/api/search', async (req, res) => {
           sourceUrl: p.sourceUrl,
           size: p.size,
           prices,
+          barcode: p.barcode || null,
         }, false);
         if (out.ok) {
           result.autoAdd = { status: 'added', name: out.item.name, shop: out.item.shop, price: out.item.price };
@@ -146,7 +147,7 @@ app.get('/api/search', async (req, res) => {
 // { ok, item } on success, { duplicate, existing, score } when a
 // similar item is already on the list, or { error } when invalid.
 function tryAddItem(fields, addAnyway) {
-  const { name, shop, price, wasPrice, promoPct, onSpecial, source, sourceUrl, size, prices, qty } = fields || {};
+  const { name, shop, price, wasPrice, promoPct, onSpecial, source, sourceUrl, size, prices, qty, barcode, pending } = fields || {};
   if (!name || !String(name).trim()) return { error: 'Item name is required' };
   const targetShop = SHOPS.includes(shop) ? shop : 'Woolworths';
   const d = store.data;
@@ -165,6 +166,13 @@ function tryAddItem(fields, addAnyway) {
     size: size || '',
     prices: prices && typeof prices === 'object' ? prices : {},
     qty: Number.isFinite(qty) && qty > 0 ? Math.floor(qty) : 1,
+    // Scanned items: the barcode they were scanned with, and whether
+    // they still need pricing. A pending item has no store assignment
+    // that means anything yet — Finalize the list gives it one.
+    barcode: barcode ? String(barcode).replace(/\D/g, '') : null,
+    pending: Boolean(pending),
+    finalizedAt: null,
+    noPrice: false,
     addedAt: new Date().toISOString(),
   };
   d.list.push(item);
@@ -216,6 +224,156 @@ app.post('/api/list/clear', (req, res) => {
   store.data.list = [];
   store.save();
   res.json({ cleared: true, ...listTotals([]) });
+});
+
+// ---------- Fast scan-add ----------
+// The all-week flow: a scanned barcode (or a photographed product's
+// confirmed name) goes on the list FAST — no four-store price
+// comparison. The barcode is resolved to a product name with one quick
+// lookup (resolveBarcode); a mis-read barcode is refused with the same
+// note as a search, and a barcode no store can tie to a product comes
+// back unresolved so the app can ask for the name instead of guessing.
+// The price and shop assignment are Finalize's job, not this call's.
+// The duplicate guard is the same one manual adds use.
+app.post('/api/list/scan-add', async (req, res) => {
+  const { barcode, name, size, addAnyway } = req.body || {};
+  try {
+    let productName = String(name || '').trim();
+    let productSize = String(size || '').trim();
+    let productBarcode = barcode ? String(barcode).replace(/\D/g, '') : null;
+    if (productBarcode) {
+      const resolved = await resolveBarcode(productBarcode);
+      if (!resolved.ok && resolved.reason === 'misread') {
+        return res.status(400).json({ error: 'misread', message: resolved.note });
+      }
+      if (resolved.ok) {
+        productName = resolved.product.name;
+        productSize = resolved.product.size || productSize;
+      } else if (!productName) {
+        return res.status(404).json({
+          error: 'unresolved',
+          message: 'No product could be matched to this barcode — type the product name instead.',
+        });
+      }
+    }
+    if (!productName) return res.status(400).json({ error: 'Item name is required' });
+    const out = tryAddItem({
+      name: productName,
+      size: productSize,
+      barcode: productBarcode,
+      pending: true,
+    }, Boolean(addAnyway));
+    if (out.error) return res.status(400).json({ error: out.error });
+    if (out.duplicate) {
+      return res.status(409).json({
+        error: 'duplicate',
+        message: 'Already on your list',
+        name: productName,
+        existing: out.existing,
+        score: out.score,
+      });
+    }
+    res.status(201).json({ added: out.item, ...listTotals(store.data.list) });
+  } catch (e) {
+    console.error('[scan-add]', e);
+    res.status(500).json({ error: 'Could not add: ' + e.message });
+  }
+});
+
+// ---------- Finalize the list ----------
+// Pressed when it's time to go shopping: re-checks every item live
+// across all four stores (by barcode when the item has one — the same
+// searchAll with its barcode name-fallback — otherwise by name), moves
+// each item to its cheapest store, refreshes its price, and rebuilds
+// the list grouped by shop. Items no store can price stay on the list
+// marked "No current price found" — nothing is ever dropped silently.
+// Runs as a background job so the phone can watch progress ("Checking
+// 3 of 8…") instead of staring at one long request; the list is saved
+// after each item, so a restart mid-finalize keeps what's done.
+let finalizeJob = null;
+
+async function runFinalize(job) {
+  const d = store.data;
+  for (const entry of job.items) {
+    const item = d.list.find((i) => i.id === entry.id);
+    job.done += 1;
+    job.current = item ? item.name : entry.name;
+    if (!item) { job.summary.skipped += 1; continue; }
+    const query = item.barcode || item.name;
+    try {
+      const result = await searchAll(query);
+      if (result.verdict) {
+        const ticket = result.tickets.find((t) => t.store === result.verdict.store);
+        const p = ticket && ticket.product;
+        const prices = {};
+        for (const t of result.tickets) if (t.product) prices[t.store] = t.product.price;
+        item.shop = result.verdict.store;
+        item.price = result.verdict.price;
+        item.wasPrice = p ? (p.wasPrice || null) : null;
+        item.promoPct = p ? (p.promoPct || null) : null;
+        item.onSpecial = p ? Boolean(p.onSpecial) : false;
+        item.source = p ? p.source : null;
+        item.sourceUrl = p ? p.sourceUrl : null;
+        item.size = (p && p.size) || item.size || '';
+        item.prices = prices;
+        item.pending = false;
+        item.noPrice = false;
+        item.finalizedAt = new Date().toISOString();
+        job.summary.priced += 1;
+      } else {
+        // No store could price it right now — keep the item, keep its
+        // old shop, but clear the stale price so the list never shows
+        // a price that isn't current.
+        item.price = null;
+        item.wasPrice = null;
+        item.promoPct = null;
+        item.onSpecial = false;
+        item.prices = {};
+        item.pending = true;
+        item.noPrice = true;
+        item.finalizedAt = new Date().toISOString();
+        job.summary.noPrice += 1;
+      }
+    } catch (e) {
+      console.error('[finalize]', item.name, e.message);
+      job.summary.skipped += 1;
+    }
+    store.save();
+  }
+  job.status = 'done';
+  job.finishedAt = new Date().toISOString();
+}
+
+app.post('/api/list/finalize/start', (req, res) => {
+  if (finalizeJob && finalizeJob.status === 'running') {
+    return res.json({ jobId: finalizeJob.id, total: finalizeJob.total, done: finalizeJob.done, status: 'running', alreadyRunning: true });
+  }
+  if (!store.data.list.length) return res.status(400).json({ error: 'Your list is empty — add some items first.' });
+  const items = store.data.list.map((i) => ({ id: i.id, name: i.name }));
+  finalizeJob = {
+    id: 'finalize-' + Date.now(),
+    status: 'running',
+    total: items.length,
+    done: 0,
+    current: null,
+    items,
+    summary: { priced: 0, noPrice: 0, skipped: 0 },
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+  };
+  runFinalize(finalizeJob).catch((e) => {
+    console.error('[finalize] job failed:', e);
+    finalizeJob.status = 'error';
+  });
+  res.json({ jobId: finalizeJob.id, total: finalizeJob.total, done: 0, status: 'running' });
+});
+
+app.get('/api/list/finalize/status', (req, res) => {
+  const jobId = String(req.query.id || '');
+  if (!jobId) return res.status(400).json({ error: 'Missing job id (?id=...)' });
+  if (!finalizeJob || finalizeJob.id !== jobId) return res.status(404).json({ error: 'Finalize job not found' });
+  const { id, status, total, done, current, summary, startedAt, finishedAt } = finalizeJob;
+  res.json({ jobId: id, status, total, done, current, summary, startedAt, finishedAt });
 });
 
 // ---------- Watchlist / recent / history ----------
