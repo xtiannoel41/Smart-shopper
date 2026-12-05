@@ -36,7 +36,11 @@
     mode = m;
     $('mode-list').classList.toggle('active', m === 'list');
     $('mode-compare').classList.toggle('active', m === 'compare');
+    // In list mode the camera's name button adds the item fast;
+    // in compare mode it runs a price check, as before.
+    $('camera-search-name').textContent = m === 'list' ? 'Add to list' : 'Search';
   }
+  $('camera-search-name').textContent = 'Add to list'; // default mode is list
   $('mode-list').addEventListener('click', () => setMode('list'));
   $('mode-compare').addEventListener('click', () => setMode('compare'));
   $('dlg-list').addEventListener('click', () => { setMode('list'); closeDialog(); $('search-input').focus(); });
@@ -220,6 +224,7 @@
       sourceUrl: p.sourceUrl,
       size: p.size,
       prices: pricesMapFromResults(),
+      barcode: p.barcode || null,
     };
     addToList(payload);
   }
@@ -250,14 +255,114 @@
   $('dup-cancel').addEventListener('click', () => { $('dup-overlay').hidden = true; pendingAdd = null; });
   $('dup-add-anyway').addEventListener('click', () => {
     $('dup-overlay').hidden = true;
-    if (pendingAdd) addToList(pendingAdd, true);
+    if (!pendingAdd) return;
+    if (pendingAdd.scanAdd) {
+      const { scanAdd: _drop, ...payload } = pendingAdd;
+      scanAdd({ ...payload, addAnyway: true });
+    } else {
+      addToList(pendingAdd, true);
+    }
   });
+
+  // ---------- Fast scan-add ----------
+  // A scan (or a confirmed photo suggestion) adds the item to the list
+  // WITHOUT a price check — the server resolves the barcode to a name
+  // with one quick lookup, and Finalize does the pricing at shopping
+  // time. The duplicate guard is the same one manual adds use; "Add it
+  // anyway" re-sends this same call with addAnyway.
+  async function scanAdd(payload) {
+    try {
+      const data = await api('/api/list/scan-add', { method: 'POST', body: JSON.stringify(payload) });
+      // Pending items have no shop yet, so mark the name under every
+      // shop — a later price check then shows it as already on the list
+      // whichever shop's ticket it is.
+      for (const s of SHOPS) onListKeys.add(s + '|' + data.added.name.toLowerCase());
+      renderList(data);
+      $('list-status').textContent = 'Added to your list: ' + data.added.name + (data.added.size ? ' ' + data.added.size : '') + ' — finalise the list before you shop to get its price.';
+      $('list-status').className = 'status ok';
+      $('search-status').textContent = '';
+    } catch (e) {
+      if (e.status === 409 && e.data && e.data.existing) {
+        pendingAdd = { ...payload, scanAdd: true };
+        $('dup-text').textContent = '"' + (e.data.name || payload.name || payload.barcode || 'This item') + '" is already on your list under ' + e.data.existing.shop +
+          (e.data.existing.price ? ' at ' + money(e.data.existing.price) : '') + '. Add it again, or keep the one you have?';
+        $('dup-overlay').hidden = false;
+        $('search-status').textContent = '';
+      } else if (e.status === 404 && e.data && e.data.error === 'unresolved') {
+        // No store could tie the barcode to a product — ask for the
+        // name instead of guessing. Reopen the camera dialog on the
+        // manual name box, where the user already is.
+        $('search-status').textContent = '';
+        openCamera();
+        $('camera-manual').hidden = false;
+        $('camera-status').textContent = 'No product matched that barcode — type the product name instead.';
+        $('camera-status').className = 'status error';
+      } else {
+        const msg = (e.data && e.data.message) || e.message;
+        $('search-status').textContent = 'Could not add: ' + msg;
+        $('search-status').className = 'status error';
+      }
+    }
+  }
+
+  // ---------- Finalize the list ----------
+  // Re-checks every item live and rebuilds the list by cheapest shop.
+  // Runs as a server job; this polls its progress so the screen shows
+  // "Checking 3 of 8…" instead of hanging.
+  let finalizeTimer = null;
+  $('finalize-btn').addEventListener('click', finalizeList);
+
+  async function finalizeList() {
+    if ($('finalize-btn').disabled) return;
+    $('finalize-btn').disabled = true;
+    $('list-status').textContent = 'Starting finalise…';
+    $('list-status').className = 'status';
+    try {
+      const start = await api('/api/list/finalize/start', { method: 'POST', body: '{}' });
+      if (start.alreadyRunning) $('list-status').textContent = 'Finalise already running — picking up its progress…';
+      pollFinalize(start.jobId);
+    } catch (e) {
+      $('finalize-btn').disabled = false;
+      $('list-status').textContent = 'Could not finalise: ' + e.message;
+      $('list-status').className = 'status error';
+    }
+  }
+
+  async function pollFinalize(jobId) {
+    try {
+      const s = await api('/api/list/finalize/status?id=' + encodeURIComponent(jobId));
+      if (s.status === 'running') {
+        $('list-status').textContent = 'Checking ' + s.done + ' of ' + s.total + (s.current ? ' — ' + s.current : '') + '…';
+        $('list-status').className = 'status';
+        finalizeTimer = setTimeout(() => pollFinalize(jobId), 1000);
+        return;
+      }
+      $('finalize-btn').disabled = false;
+      const sum = s.summary || { priced: 0, noPrice: 0, skipped: 0 };
+      $('list-status').textContent = 'Finalised: ' + sum.priced + ' priced at the cheapest shop' +
+        (sum.noPrice ? ', ' + sum.noPrice + ' with no current price' : '') +
+        (sum.skipped ? ', ' + sum.skipped + " couldn't be checked" : '') + '.';
+      $('list-status').className = 'status ok';
+      await loadList();
+    } catch (e) {
+      $('finalize-btn').disabled = false;
+      $('list-status').textContent = 'Finalise check failed: ' + e.message + ' — your list is unchanged, tap Finalize again to retry.';
+      $('list-status').className = 'status error';
+    }
+  }
 
   // ---------- List rendering ----------
   async function loadList() {
     try {
       const data = await api('/api/list');
-      onListKeys = new Set(data.items.map((i) => i.shop + '|' + i.name.toLowerCase()));
+      onListKeys = new Set();
+      for (const i of data.items) {
+        if (i.pending) {
+          for (const s of SHOPS) onListKeys.add(s + '|' + i.name.toLowerCase());
+        } else {
+          onListKeys.add(i.shop + '|' + i.name.toLowerCase());
+        }
+      }
       renderList(data);
     } catch (e) {
       $('list-status').textContent = 'Could not load your list: ' + e.message;
@@ -275,15 +380,46 @@
       refreshDialogList();
       return;
     }
+    // Items scanned during the week that have no price yet — shown
+    // first, on their own, so they never look like a shop's items.
+    const pending = data.items.filter((i) => i.pending);
+    if (pending.length) {
+      const group = document.createElement('div');
+      group.className = 'shop-group pending-group';
+      group.innerHTML = '<h3><span>⏳ To finalise</span><span class="subtotal">No prices yet</span></h3>';
+      for (const item of pending) {
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        const note = item.finalizedAt ? 'No current price found' : 'No price yet — tap Finalize the list to check prices';
+        row.innerHTML =
+          '<span class="item-name">' + esc(item.name) + (item.size ? ' <span class="pending-size">' + esc(item.size) + '</span>' : '') + (item.qty > 1 ? ' ×' + item.qty : '') + '</span>' +
+          '<span class="pending-note">' + esc(note) + '</span>' +
+          '<button class="remove-btn" type="button" title="Remove" aria-label="Remove">✕</button>';
+        row.querySelector('.remove-btn').addEventListener('click', async () => {
+          try {
+            const d = await api('/api/list/remove', { method: 'POST', body: JSON.stringify({ id: item.id }) });
+            for (const s of SHOPS) onListKeys.delete(s + '|' + item.name.toLowerCase());
+            renderList(d);
+          } catch (e) {
+            $('list-status').textContent = 'Could not remove: ' + e.message;
+            $('list-status').className = 'status error';
+          }
+        });
+        group.appendChild(row);
+      }
+      groupsEl.appendChild(group);
+    }
     for (const shop of SHOPS) {
       const g = data.byShop[shop];
       if (!g || !g.items.length) continue;
+      const pricedItems = g.items.filter((i) => !i.pending);
+      if (!pricedItems.length) continue;
       const group = document.createElement('div');
       group.className = 'shop-group';
       const cheapestShop = Object.entries(data.singleStoreTotals || {}).sort((a, b) => a[1] - b[1])[0];
       group.innerHTML = '<h3><span><span class="store-dot" style="background:' + (SHOP_COLOURS[shop] || '#666') + '"></span>' + esc(shop) +
         '</span><span class="subtotal">Subtotal ' + money(g.subtotal) + '</span></h3>';
-      for (const item of g.items) {
+      for (const item of pricedItems) {
         const row = document.createElement('div');
         row.className = 'list-item';
         const cheapestPriceShop = Object.entries(item.prices || {}).sort((a, b) => a[1] - b[1])[0];
@@ -455,7 +591,13 @@
     const name = $('camera-name').value.trim();
     if (!name) return;
     closeCamera();
-    doSearch(name);
+    if (mode === 'list') {
+      $('search-status').textContent = 'Adding "' + name + '" to your list…';
+      $('search-status').className = 'status';
+      scanAdd({ name });
+    } else {
+      doSearch(name);
+    }
   });
 
   async function openCamera() {
@@ -640,10 +782,17 @@
 
   function onBarcodeFound(barcode) {
     stopLiveScan();
-    $('camera-status').textContent = 'Barcode found: ' + barcode + ' — searching…';
-    $('camera-status').className = 'status ok';
     closeCamera();
-    doSearch(barcode);
+    // In list mode a scan just adds the item fast — no full price
+    // check; Finalize does the pricing at shopping time. In compare
+    // mode a scan is a price check, as before.
+    if (mode === 'list') {
+      $('search-status').textContent = 'Barcode found: ' + barcode + ' — adding to your list…';
+      $('search-status').className = 'status';
+      scanAdd({ barcode });
+    } else {
+      doSearch(barcode);
+    }
   }
 
   // ---------- Object identification (on-device only) ----------
@@ -750,7 +899,9 @@
       $('camera-status').className = 'status';
       const label = await identifyObject(canvas);
       if (label) {
-        $('camera-status').textContent = 'Looks like: ' + label + ' — tap Search to check prices, or type a different name.';
+        $('camera-status').textContent = 'Looks like: ' + label + (mode === 'list'
+          ? ' — tap Add to list, or type a different name.'
+          : ' — tap Search to check prices, or type a different name.');
         $('camera-status').className = 'status ok';
         $('camera-manual').hidden = false;
         $('camera-name').value = label;
