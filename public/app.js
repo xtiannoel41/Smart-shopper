@@ -11,6 +11,17 @@
   const $ = (id) => document.getElementById(id);
   const money = (n) => '$' + Number(n || 0).toFixed(2);
 
+  // Short "6 Dec, 9:41am" label for a stored price's check time — used
+  // wherever a price came from the cut-off snapshot instead of a live
+  // check, so it is never mistaken for a fresh price.
+  function fmtCheckedAt(iso) {
+    try {
+      const d = new Date(iso);
+      return d.toLocaleDateString('en-AU', { day: 'numeric', month: 'short' }) + ', ' +
+        d.toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit' });
+    } catch (_) { return ''; }
+  }
+
   let mode = 'list'; // 'list' | 'compare'
   let currentResults = null;
   let pendingAdd = null;
@@ -93,7 +104,11 @@
       clearInterval(timer);
       $('search-btn').disabled = false;
       const secs = ((Date.now() - started) / 1000).toFixed(1);
-      $('search-status').textContent = 'Prices checked live at ' + new Date(result.fetchedAt).toLocaleTimeString('en-AU') + ' (' + secs + 's)';
+      // A snapshot price is a stored price, not a live one — say when
+      // it was checked instead of claiming it was checked live now.
+      $('search-status').textContent = result.fromSnapshot
+        ? 'Price from ' + fmtCheckedAt(result.checkedAt) + ' — stored price, re-checked at Finalize'
+        : 'Prices checked live at ' + new Date(result.fetchedAt).toLocaleTimeString('en-AU') + ' (' + secs + 's)';
       currentResults = result;
       renderResults(result);
       showAutoAddNote(result);
@@ -112,7 +127,8 @@
     const aa = result && result.autoAdd;
     if (!aa || aa.status === 'none') { el.textContent = ''; return; }
     if (aa.status === 'added') {
-      el.textContent = 'Added to your list: ' + aa.shop + ' ' + aa.name + ' ' + money(aa.price) + ' (cheapest)';
+      el.textContent = 'Added to your list: ' + aa.shop + ' ' + aa.name + ' ' + money(aa.price) + ' (cheapest)' +
+        (result.fromSnapshot ? ' — price from ' + fmtCheckedAt(result.checkedAt) : '');
       el.className = 'status ok';
       // Refresh the list (and the tickets' "On your list" state).
       await loadList();
@@ -135,7 +151,10 @@
         '<p>' + esc(result.verdict.productName) +
         (result.verdict.savingVsMostExpensive > 0
           ? ' · saves ' + money(result.verdict.savingVsMostExpensive) + ' vs the dearest like-for-like price'
-          : '') + '</p>';
+          : '') + '</p>' +
+        (result.fromSnapshot
+          ? '<p class="snapshot-note">Price from ' + esc(fmtCheckedAt(result.checkedAt)) + ' — re-checked at Finalize</p>'
+          : '');
     } else {
       verdictEl.hidden = true;
     }
@@ -225,6 +244,10 @@
       size: p.size,
       prices: pricesMapFromResults(),
       barcode: p.barcode || null,
+      // When this price was checked, and whether it was live or from
+      // the cut-off snapshot — Finalize's skip-today rule reads this.
+      priceCheckedAt: currentResults ? currentResults.fetchedAt : null,
+      priceSource: currentResults && currentResults.fromSnapshot ? 'snapshot' : 'live',
     };
     addToList(payload);
   }
@@ -268,8 +291,11 @@
   // A scan (or a confirmed photo suggestion) adds the item to the list
   // WITHOUT a price check — the server resolves the barcode to a name
   // with one quick lookup, and Finalize does the pricing at shopping
-  // time. The duplicate guard is the same one manual adds use; "Add it
-  // anyway" re-sends this same call with addAnyway.
+  // time — unless the cut-off snapshot already holds a price for that
+  // exact item, in which case it comes back already priced, labelled
+  // with when it was checked. The duplicate guard is the same one
+  // manual adds use; "Add it anyway" re-sends this same call with
+  // addAnyway.
   async function scanAdd(payload) {
     try {
       const data = await api('/api/list/scan-add', { method: 'POST', body: JSON.stringify(payload) });
@@ -278,7 +304,11 @@
       // whichever shop's ticket it is.
       for (const s of SHOPS) onListKeys.add(s + '|' + data.added.name.toLowerCase());
       renderList(data);
-      $('list-status').textContent = 'Added to your list: ' + data.added.name + (data.added.size ? ' ' + data.added.size : '') + ' — finalise the list before you shop to get its price.';
+      // A snapshot-priced scan is labelled with when its price was
+      // checked; a pending scan still says Finalize will price it.
+      $('list-status').textContent = data.fromSnapshot && data.added.priceCheckedAt
+        ? 'Added to your list: ' + data.added.name + (data.added.size ? ' ' + data.added.size : '') + ' — price from ' + fmtCheckedAt(data.added.priceCheckedAt) + ' (stored, re-checked at Finalize).'
+        : 'Added to your list: ' + data.added.name + (data.added.size ? ' ' + data.added.size : '') + ' — finalise the list before you shop to get its price.';
       $('list-status').className = 'status ok';
       $('search-status').textContent = '';
     } catch (e) {
@@ -338,8 +368,9 @@
         return;
       }
       $('finalize-btn').disabled = false;
-      const sum = s.summary || { priced: 0, noPrice: 0, skipped: 0 };
+      const sum = s.summary || { priced: 0, noPrice: 0, skipped: 0, fresh: 0 };
       $('list-status').textContent = 'Finalised: ' + sum.priced + ' priced at the cheapest shop' +
+        (sum.fresh ? ', ' + sum.fresh + ' already priced today' : '') +
         (sum.noPrice ? ', ' + sum.noPrice + ' with no current price' : '') +
         (sum.skipped ? ', ' + sum.skipped + " couldn't be checked" : '') + '.';
       $('list-status').className = 'status ok';
@@ -432,6 +463,7 @@
         row.innerHTML =
           '<span class="item-name">' + esc(item.name) + (item.qty > 1 ? ' ×' + item.qty : '') + '</span>' +
           (item.promoPct ? '<span class="special-tag">' + item.promoPct + '% off</span>' : '') +
+          (item.priceSource === 'snapshot' && item.priceCheckedAt ? '<span class="snapshot-tag">Price from ' + esc(fmtCheckedAt(item.priceCheckedAt)) + ' — re-checked at Finalize</span>' : '') +
           '<span class="item-price">' + money((item.price || 0) * (item.qty || 1)) + '</span>' +
           '<select aria-label="Move to shop">' + opts + '</select>' +
           '<button class="remove-btn" type="button" title="Remove" aria-label="Remove">✕</button>';
