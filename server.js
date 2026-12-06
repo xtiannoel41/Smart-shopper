@@ -5,8 +5,9 @@ require('dotenv').config();
 const path = require('path');
 const express = require('express');
 const store = require('./lib/store');
-const { searchAll, resolveBarcode } = require('./lib/prices');
+const { searchAll, resolveBarcode, isBarcodeQuery, validBarcode } = require('./lib/prices');
 const { findSimilarItem } = require('./lib/similar');
+const { findSnapshot, snapshotUsable, recordSnapshot, snapshotToResult, dayKey } = require('./lib/snapshot');
 const { buildChecklistPdf, listAsText } = require('./lib/pdf');
 const mailer = require('./lib/mailer');
 
@@ -76,7 +77,12 @@ function listTotals(list) {
   return { byShop, total: Math.round(total * 100) / 100, saving, singleStoreTotals };
 }
 
-// ---------- Search (live prices, fetched at search time) ----------
+// ---------- Search ----------
+// A typed search first checks the cut-off snapshot: a price for that
+// exact item checked at or after the last Finalize is reused immediately
+// — no live search. Otherwise exactly one live check runs (searchAll),
+// and its result replaces the snapshot for that item. A mis-read barcode
+// never matches a snapshot; the live path below refuses it as before.
 app.get('/api/search', async (req, res) => {
   const query = String(req.query.q || '').trim();
   if (!query) return res.status(400).json({ error: 'Missing search query (?q=...)' });
@@ -84,40 +90,47 @@ app.get('/api/search', async (req, res) => {
   // switches the "Auto-add cheapest to list" toggle off.
   const autoAddParam = String(req.query.autoAdd ?? '1').toLowerCase();
   const autoAddOn = autoAddParam !== '0' && autoAddParam !== 'false' && autoAddParam !== 'off';
+  const d = store.data;
+  // A barcode query is a number, not words: it can only match a
+  // snapshot keyed by that exact barcode, never a name.
+  const snap = (!isBarcodeQuery(query) || validBarcode(query))
+    ? findSnapshot(d, isBarcodeQuery(query) ? { query, barcode: query } : { query })
+    : null;
+  if (snap && snapshotUsable(snap, d.lastFinalizeAt)) {
+    const result = snapshotToResult(snap, query);
+    result.autoAdd = { status: 'none' };
+    if (autoAddOn) result.autoAdd = autoAddVerdict(result, 'snapshot');
+    d.recent = [query, ...d.recent.filter((r) => r.toLowerCase() !== query.toLowerCase())].slice(0, 10);
+    d.history.unshift({
+      query,
+      fetchedAt: result.fetchedAt,
+      snapshot: true,
+      tickets: result.tickets.map((t) => ({
+        store: t.store,
+        status: t.status,
+        price: t.product ? t.product.price : null,
+        wasPrice: t.product ? t.product.wasPrice : null,
+        promoPct: t.product ? t.product.promoPct : null,
+        name: t.product ? t.product.name : null,
+        source: t.source,
+      })),
+      verdict: result.verdict,
+    });
+    d.history = d.history.slice(0, 30);
+    store.save();
+    return res.json(result);
+  }
   try {
     const result = await searchAll(query);
     // Auto-add the cheapest (verdict) item to the list, honouring the
     // same duplicate guard as a manual add: a similar item already on
     // the list is never added twice — the response says so instead.
     result.autoAdd = { status: 'none' };
-    if (autoAddOn && result.verdict) {
-      const ticket = result.tickets.find((t) => t.store === result.verdict.store);
-      if (ticket && ticket.product) {
-        const prices = {};
-        for (const t of result.tickets) if (t.product) prices[t.store] = t.product.price;
-        const p = ticket.product;
-        const out = tryAddItem({
-          name: p.name,
-          shop: ticket.store,
-          price: p.price,
-          wasPrice: p.wasPrice,
-          promoPct: p.promoPct,
-          onSpecial: p.onSpecial,
-          source: p.source,
-          sourceUrl: p.sourceUrl,
-          size: p.size,
-          prices,
-          barcode: p.barcode || null,
-        }, false);
-        if (out.ok) {
-          result.autoAdd = { status: 'added', name: out.item.name, shop: out.item.shop, price: out.item.price };
-        } else if (out.duplicate) {
-          result.autoAdd = { status: 'already', name: p.name, existingShop: out.existing.shop, existingName: out.existing.name, existingPrice: out.existing.price };
-        }
-      }
-    }
+    if (autoAddOn) result.autoAdd = autoAddVerdict(result, 'live');
+    // The live check's result becomes the snapshot for this item, so a
+    // later re-entry can reuse it instead of searching again.
+    recordSnapshot(d, result, { query });
     // Recent searches + price history (labelled with the fetch time).
-    const d = store.data;
     d.recent = [query, ...d.recent.filter((r) => r.toLowerCase() !== query.toLowerCase())].slice(0, 10);
     d.history.unshift({
       query,
@@ -142,12 +155,47 @@ app.get('/api/search', async (req, res) => {
   }
 });
 
+// Shared by the live search and the snapshot path: add the cheapest
+// (verdict) item to the list, honouring the same duplicate guard as a
+// manual add. priceSource records whether the price came from a live
+// check or from the cut-off snapshot, so the UI can label it honestly.
+function autoAddVerdict(result, priceSource) {
+  if (!result.verdict) return { status: 'none' };
+  const ticket = result.tickets.find((t) => t.store === result.verdict.store);
+  if (!ticket || !ticket.product) return { status: 'none' };
+  const prices = {};
+  for (const t of result.tickets) if (t.product) prices[t.store] = t.product.price;
+  const p = ticket.product;
+  const out = tryAddItem({
+    name: p.name,
+    shop: ticket.store,
+    price: p.price,
+    wasPrice: p.wasPrice,
+    promoPct: p.promoPct,
+    onSpecial: p.onSpecial,
+    source: p.source,
+    sourceUrl: p.sourceUrl,
+    size: p.size,
+    prices,
+    barcode: p.barcode || null,
+    priceCheckedAt: result.fetchedAt,
+    priceSource,
+  }, false);
+  if (out.ok) {
+    return { status: 'added', name: out.item.name, shop: out.item.shop, price: out.item.price };
+  }
+  if (out.duplicate) {
+    return { status: 'already', name: p.name, existingShop: out.existing.shop, existingName: out.existing.name, existingPrice: out.existing.price };
+  }
+  return { status: 'none' };
+}
+
 // ---------- Shopping list ----------
 // Shared by POST /api/list/add and the search auto-add. Returns
 // { ok, item } on success, { duplicate, existing, score } when a
 // similar item is already on the list, or { error } when invalid.
 function tryAddItem(fields, addAnyway) {
-  const { name, shop, price, wasPrice, promoPct, onSpecial, source, sourceUrl, size, prices, qty, barcode, pending } = fields || {};
+  const { name, shop, price, wasPrice, promoPct, onSpecial, source, sourceUrl, size, prices, qty, barcode, pending, priceCheckedAt, priceSource } = fields || {};
   if (!name || !String(name).trim()) return { error: 'Item name is required' };
   const targetShop = SHOPS.includes(shop) ? shop : 'Woolworths';
   const d = store.data;
@@ -173,6 +221,14 @@ function tryAddItem(fields, addAnyway) {
     pending: Boolean(pending),
     finalizedAt: null,
     noPrice: false,
+    // When this price was checked, and whether it came from a live
+    // check or the cut-off snapshot — Finalize's skip-today rule and
+    // the "Price from …" label both read these.
+    priceCheckedAt: typeof priceCheckedAt === 'string' && priceCheckedAt ? priceCheckedAt : null,
+    priceSource: priceSource === 'snapshot' || priceSource === 'live' ? priceSource : null,
+    // True once the user moves the item to a shop by hand — Finalize
+    // then keeps that shop instead of moving it to the cheapest.
+    manualShop: false,
     addedAt: new Date().toISOString(),
   };
   d.list.push(item);
@@ -205,6 +261,9 @@ app.post('/api/list/move', (req, res) => {
   if (!item) return res.status(404).json({ error: 'Item not found' });
   const cheapest = Object.entries(item.prices || {}).sort((a, b) => a[1] - b[1])[0];
   item.shop = shop;
+  // A hand move is the user's choice: Finalize keeps this shop instead
+  // of moving the item to the cheapest.
+  item.manualShop = true;
   if (item.prices && typeof item.prices[shop] === 'number') item.price = item.prices[shop];
   store.save();
   res.json({ moved: item, cheapestShop: cheapest ? cheapest[0] : null, ...listTotals(store.data.list) });
@@ -233,8 +292,11 @@ app.post('/api/list/clear', (req, res) => {
 // lookup (resolveBarcode); a mis-read barcode is refused with the same
 // note as a search, and a barcode no store can tie to a product comes
 // back unresolved so the app can ask for the name instead of guessing.
-// The price and shop assignment are Finalize's job, not this call's.
-// The duplicate guard is the same one manual adds use.
+// The price and shop assignment are Finalize's job, not this call's —
+// unless the cut-off snapshot already holds a price for this exact item
+// checked at or after the last Finalize, in which case the stored price
+// is used immediately (labelled with when it was checked) and no live
+// search runs. The duplicate guard is the same one manual adds use.
 app.post('/api/list/scan-add', async (req, res) => {
   const { barcode, name, size, addAnyway } = req.body || {};
   try {
@@ -257,6 +319,45 @@ app.post('/api/list/scan-add', async (req, res) => {
       }
     }
     if (!productName) return res.status(400).json({ error: 'Item name is required' });
+    // Cut-off snapshot: a price for this exact item (by barcode, or by
+    // name + size) checked at or after the last Finalize is used
+    // immediately — no live search. The item goes on the list already
+    // priced, at its cheapest shop, labelled with when it was checked.
+    // With no usable snapshot the fast path stands: the item goes on
+    // unpriced (pending) and Finalize does the one live check at
+    // shopping time — scanning stays fast all week, as designed.
+    const d = store.data;
+    const snap = findSnapshot(d, { barcode: productBarcode, name: productName, names: [productName], size: productSize });
+    if (snap && snapshotUsable(snap, d.lastFinalizeAt)) {
+      const ticket = snap.tickets.find((t) => t.store === snap.verdict.store);
+      const p = ticket && ticket.product;
+      const out = tryAddItem({
+        name: productName,
+        shop: snap.verdict.store,
+        price: snap.verdict.price,
+        wasPrice: p ? (p.wasPrice || null) : null,
+        promoPct: p ? (p.promoPct || null) : null,
+        onSpecial: p ? Boolean(p.onSpecial) : false,
+        source: p ? p.source : null,
+        sourceUrl: p ? p.sourceUrl : null,
+        size: productSize || (p && p.size) || '',
+        prices: snap.prices || {},
+        barcode: productBarcode,
+        priceCheckedAt: snap.fetchedAt,
+        priceSource: 'snapshot',
+      }, Boolean(addAnyway));
+      if (out.error) return res.status(400).json({ error: out.error });
+      if (out.duplicate) {
+        return res.status(409).json({
+          error: 'duplicate',
+          message: 'Already on your list',
+          name: productName,
+          existing: out.existing,
+          score: out.score,
+        });
+      }
+      return res.status(201).json({ added: out.item, fromSnapshot: true, checkedAt: snap.fetchedAt, ...listTotals(store.data.list) });
+    }
     const out = tryAddItem({
       name: productName,
       size: productSize,
@@ -290,36 +391,91 @@ app.post('/api/list/scan-add', async (req, res) => {
 // Runs as a background job so the phone can watch progress ("Checking
 // 3 of 8…") instead of staring at one long request; the list is saved
 // after each item, so a restart mid-finalize keeps what's done.
+//
+// Two speed rules (6 Dec 2026):
+//   - Items are checked 4 at a time, not one by one.
+//   - A price already checked today is NEVER re-checked: items priced
+//     today keep their stored price and shop and are reported as
+//     fresh. Only waiting items and items last checked before today
+//     get a live check. (An item with no price at all is always
+//     re-checked — there is no price to keep.)
+// A hand move is respected: an item the user moved to a shop by hand
+// stays at that shop, priced at that shop's price. When the run
+// completes, lastFinalizeAt is updated — it is the cut-off for snapshot
+// pricing until the next Finalize.
 let finalizeJob = null;
+
+const FINALIZE_CONCURRENCY = 4;
+
+// True when the item already carries a price checked today (in Chris's
+// timezone) — from a search, a snapshot add, or an earlier Finalize.
+// priceCheckedAt is preferred; finalizedAt covers items priced before
+// this field existed.
+function pricedToday(item) {
+  const at = item.priceCheckedAt || item.finalizedAt;
+  if (!at || item.price == null || item.pending) return false;
+  try {
+    return dayKey(new Date(at)) === dayKey(new Date());
+  } catch (_) {
+    return false;
+  }
+}
 
 async function runFinalize(job) {
   const d = store.data;
-  for (const entry of job.items) {
+  let next = 0;
+
+  async function checkOne(entry) {
     const item = d.list.find((i) => i.id === entry.id);
-    job.done += 1;
-    job.current = item ? item.name : entry.name;
-    if (!item) { job.summary.skipped += 1; continue; }
+    job.current = entry.name;
+    if (!item) { job.summary.skipped += 1; return; }
+    if (pricedToday(item)) { job.summary.fresh += 1; return; }
     const query = item.barcode || item.name;
     try {
       const result = await searchAll(query);
+      const prices = {};
+      for (const t of result.tickets) if (t.product) prices[t.store] = t.product.price;
       if (result.verdict) {
-        const ticket = result.tickets.find((t) => t.store === result.verdict.store);
+        // Cheapest shop — unless the user moved it by hand, in which
+        // case their shop stands and the price shown is that shop's.
+        const targetShop = item.manualShop ? item.shop : result.verdict.store;
+        const ticket = result.tickets.find((t) => t.store === targetShop);
         const p = ticket && ticket.product;
-        const prices = {};
-        for (const t of result.tickets) if (t.product) prices[t.store] = t.product.price;
-        item.shop = result.verdict.store;
-        item.price = result.verdict.price;
-        item.wasPrice = p ? (p.wasPrice || null) : null;
-        item.promoPct = p ? (p.promoPct || null) : null;
-        item.onSpecial = p ? Boolean(p.onSpecial) : false;
-        item.source = p ? p.source : null;
-        item.sourceUrl = p ? p.sourceUrl : null;
-        item.size = (p && p.size) || item.size || '';
-        item.prices = prices;
-        item.pending = false;
-        item.noPrice = false;
-        item.finalizedAt = new Date().toISOString();
-        job.summary.priced += 1;
+        if (p) {
+          item.shop = targetShop;
+          item.price = p.price;
+          item.wasPrice = p.wasPrice || null;
+          item.promoPct = p.promoPct || null;
+          item.onSpecial = Boolean(p.onSpecial);
+          item.source = p.source;
+          item.sourceUrl = p.sourceUrl;
+          item.size = p.size || item.size || '';
+          item.prices = prices;
+          item.pending = false;
+          item.noPrice = false;
+          item.priceCheckedAt = result.fetchedAt;
+          item.priceSource = 'live';
+          item.finalizedAt = new Date().toISOString();
+          // This live check becomes the snapshot for the item, so a
+          // later re-entry can reuse it instead of searching again.
+          recordSnapshot(d, result, { query, barcode: item.barcode, names: [item.name] });
+          job.summary.priced += 1;
+        } else {
+          // No price at the shop the user picked by hand — keep the
+          // shop they chose, but say honestly there is no current
+          // price for it there. The item stays on the list.
+          item.price = null;
+          item.wasPrice = null;
+          item.promoPct = null;
+          item.onSpecial = false;
+          item.prices = {};
+          item.pending = true;
+          item.noPrice = true;
+          item.priceCheckedAt = result.fetchedAt;
+          item.priceSource = null;
+          item.finalizedAt = new Date().toISOString();
+          job.summary.noPrice += 1;
+        }
       } else {
         // No store could price it right now — keep the item, keep its
         // old shop, but clear the stale price so the list never shows
@@ -331,6 +487,8 @@ async function runFinalize(job) {
         item.prices = {};
         item.pending = true;
         item.noPrice = true;
+        item.priceCheckedAt = result.fetchedAt;
+        item.priceSource = null;
         item.finalizedAt = new Date().toISOString();
         job.summary.noPrice += 1;
       }
@@ -338,8 +496,26 @@ async function runFinalize(job) {
       console.error('[finalize]', item.name, e.message);
       job.summary.skipped += 1;
     }
-    store.save();
   }
+
+  async function worker() {
+    while (true) {
+      const idx = next++;
+      if (idx >= job.items.length) return;
+      await checkOne(job.items[idx]);
+      job.done += 1;
+      store.save();
+    }
+  }
+
+  await Promise.all(Array.from({ length: FINALIZE_CONCURRENCY }, () => worker()));
+  // The cut-off for snapshot pricing moves to when this run ran — its
+  // START, not its finish, so the prices this run checked (recorded
+  // during the run) are at or after the cut-off and stay usable for
+  // re-entry until the next Finalize. A finish timestamp would strand
+  // every snapshot this run recorded just before the cut-off.
+  d.lastFinalizeAt = job.startedAt;
+  store.save();
   job.status = 'done';
   job.finishedAt = new Date().toISOString();
 }
@@ -357,7 +533,7 @@ app.post('/api/list/finalize/start', (req, res) => {
     done: 0,
     current: null,
     items,
-    summary: { priced: 0, noPrice: 0, skipped: 0 },
+    summary: { priced: 0, noPrice: 0, skipped: 0, fresh: 0 },
     startedAt: new Date().toISOString(),
     finishedAt: null,
   };
@@ -373,7 +549,7 @@ app.get('/api/list/finalize/status', (req, res) => {
   if (!jobId) return res.status(400).json({ error: 'Missing job id (?id=...)' });
   if (!finalizeJob || finalizeJob.id !== jobId) return res.status(404).json({ error: 'Finalize job not found' });
   const { id, status, total, done, current, summary, startedAt, finishedAt } = finalizeJob;
-  res.json({ jobId: id, status, total, done, current, summary, startedAt, finishedAt });
+  res.json({ jobId: id, status, total, done, current, summary, startedAt, finishedAt, lastFinalizeAt: store.data.lastFinalizeAt });
 });
 
 // ---------- Watchlist / recent / history ----------
