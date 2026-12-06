@@ -220,6 +220,10 @@ main { max-width: 960px; margin: 0 auto; padding: 16px; }
 .list-item .item-name { flex: 1; min-width: 160px; font-size: 17px; }
 .list-item .item-price { font-weight: 800; font-size: 17px; white-space: nowrap; }
 .list-item .special-tag { color: #c2410c; font-weight: 700; font-size: 14px; }
+/* A price that came from the cut-off snapshot, not a live check — small
+   and muted, so it is never mistaken for a fresh price. */
+.snapshot-note { color: var(--muted); font-size: 14px; font-style: italic; margin: 4px 0 0; }
+.snapshot-tag { color: var(--muted); font-size: 13px; font-style: italic; }
 .list-item select {
   border: 2px solid var(--border);
   border-radius: 999px;
