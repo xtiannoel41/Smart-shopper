@@ -8,9 +8,11 @@ from the supermarkets' own public pages at search time.
 
 - **Live price search** — search any grocery product and the server checks
   current prices at **Woolworths, Coles, ALDI and IGA** at search time.
-  Every price names its source. Prices are never invented and never served
-  from a stale cache: if a store has no live price for a product, that store
-  shows **"No current price found"**.
+  Every price names its source. Prices are never invented: if a store has
+  no live price for a product, that store shows **"No current price found"**.
+  One exception — the cut-off snapshot below: a price for the exact same
+  item checked at or after the last Finalize is reused immediately and
+  labelled with when it was checked, instead of searching again.
 - **Promo % off badges** — "% OFF · was $X, now $Y". Promo % is the most
   important thing.
 - **"Buy it at …" verdict** — cheapest store first, with a like-for-like
@@ -27,11 +29,25 @@ from the supermarkets' own public pages at search time.
 - **Scan all week, Finalize before you shop** — scanning a barcode (or
   confirming a photographed product) adds it to the list fast, with no
   price check — it sits under "To finalise" with no price yet. When
-  it's time to go shopping, **Finalize the list** re-checks every item
-  live at all four stores, moves each to its cheapest shop, refreshes
-  its price, and rebuilds the list grouped by shop. Items no store can
-  price stay on the list marked "No current price found" — nothing is
-  ever dropped. Finalize can be pressed again any time to refresh.
+  it's time to go shopping, **Finalize the list** re-checks items live
+  at all four stores, 4 at a time, moves each to its cheapest shop,
+  refreshes its price, and rebuilds the list grouped by shop. Items no
+  store can price stay on the list marked "No current price found" —
+  nothing is ever dropped. Finalize never re-checks a price already
+  checked today — those items keep their stored price and are reported
+  as already priced today. A shop you picked by hand (Move to) is kept:
+  Finalize prices the item at that shop instead of moving it. Finalize
+  can be pressed again any time to refresh.
+- **Cut-off snapshot pricing** — the cut-off is the last time Finalize
+  ran. When a new item is entered (typed search, barcode scan, or photo
+  confirm) and the app already holds a price for that exact item checked
+  at or after the cut-off, the stored price is used immediately — all
+  four stores' prices as last recorded, so the cheapest-shop verdict
+  still comes from real stored data — with its checked date shown
+  ("Price from 6 Dec, 9:41am — re-checked at Finalize"). With no price
+  at or after the cut-off, exactly one live check runs and its result is
+  stored. If that live check fails, the item stays unpriced under
+  "To finalise" with an honest message — never an invented price.
 - **Watchlist, recent searches, price history** — every check is labelled
   with the time it was fetched.
 - **"Shopping List Generator" dialog** — opens centred in the middle of the
@@ -184,22 +200,33 @@ public/
 
 ## API (for tinkerers)
 
-- `GET /api/search?q=milk` — live price check, returns tickets per store,
-  verdict, alternatives, `fetchedAt`.
+- `GET /api/search?q=milk` — price check, returns tickets per store,
+  verdict, alternatives, `fetchedAt`. If a price for the exact item was
+  checked at or after the last Finalize, the stored snapshot is returned
+  instead of a live search, flagged `fromSnapshot: true` with
+  `checkedAt`; otherwise one live check runs and its result is stored.
 - `GET /api/list` — the list, grouped by shop with subtotals and saving.
 - `POST /api/list/add` — add an item (`{name, shop, price, ...}`);
   returns `409` with the existing item on a duplicate.
 - `POST /api/list/scan-add` — fast scan-add (`{barcode}` or `{name}`):
   resolves a barcode to a product name with one quick lookup and adds
   the item unpriced (pending); the price and shop come from Finalize.
-  Refuses a mis-read barcode (`400`) and a barcode no store can match
-  (`404`); duplicates return `409` like `/api/list/add`.
+  If the cut-off snapshot already holds a price for that exact item,
+  it is added already priced instead, flagged `fromSnapshot: true`
+  with `checkedAt`. Refuses a mis-read barcode (`400`) and a barcode
+  no store can match (`404`); duplicates return `409` like
+  `/api/list/add`.
 - `POST /api/list/finalize/start` — start a Finalize job: re-checks
-  every list item live at all four stores and rebuilds the list by
-  cheapest shop. Returns `{jobId, total}`.
+  list items live at all four stores, 4 at a time, and rebuilds the
+  list by cheapest shop. Items priced today are kept, not re-checked
+  (reported as `fresh` in the summary); a hand-picked shop is kept.
+  Completing a run updates the snapshot cut-off (`lastFinalizeAt`).
+  Returns `{jobId, total}`.
 - `GET /api/list/finalize/status?id=...` — poll a Finalize job:
-  `{status, total, done, current, summary}`.
-- `POST /api/list/move` — move an item to another shop.
+  `{status, total, done, current, summary, lastFinalizeAt}`.
+- `POST /api/list/move` — move an item to another shop. A hand move is
+  remembered, so Finalize keeps that shop instead of moving the item
+  to the cheapest.
 - `POST /api/list/remove` — remove an item.
 - `GET /api/watchlist`, `POST /api/watchlist/add`, `POST /api/watchlist/remove`
 - `GET /api/recent`, `GET /api/history`
